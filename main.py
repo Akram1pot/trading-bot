@@ -12,10 +12,16 @@ STATE_FILE = "last_state.json"
 PORTFOLIO_FILE = "portfolio.json"
 
 VIRTUAL_CASH = 1000.0
-
-# === نظام الفرص المتدرجة (الحل الجديد) ===
 MAX_TRADES_PER_ASSET = 5
 
+# === قائمة العملات (يمكنك إضافة المزيد هنا) ===
+COINS = [
+    ('bitcoin', 'BTC'),
+    ('pax-gold', 'PAXG'),
+    ('zcash', 'ZEC'),
+]
+
+# === نظام الفرص المتدرجة ===
 OPPORTUNITY_TIERS = [
     (15,  75,  0,   0,   "طارئة 🔴"),
     (20,  60,  6,   1,   "قوية جداً 🟠"),
@@ -127,13 +133,28 @@ def load_portfolio():
     if os.path.isfile(PORTFOLIO_FILE):
         with open(PORTFOLIO_FILE, 'r', encoding='utf-8') as f:
             return json.load(f)
+    
+    # إنشاء محفظة افتراضية لكل العملات في COINS
+    holdings = {}
+    avg_buy_price = {}
+    last_buy_price = {}
+    last_buy_time = {}
+    trades_count = {}
+    
+    for _, coin_name in COINS:
+        holdings[coin_name] = 0.0
+        avg_buy_price[coin_name] = 0.0
+        last_buy_price[coin_name] = 0.0
+        last_buy_time[coin_name] = None
+        trades_count[coin_name] = 0
+    
     return {
         'cash': VIRTUAL_CASH,
-        'holdings': {'BTC': 0.0, 'PAXG': 0.0},
-        'avg_buy_price': {'BTC': 0.0, 'PAXG': 0.0},
-        'last_buy_price': {'BTC': 0.0, 'PAXG': 0.0},
-        'last_buy_time': {'BTC': None, 'PAXG': None},
-        'trades_count': {'BTC': 0, 'PAXG': 0},
+        'holdings': holdings,
+        'avg_buy_price': avg_buy_price,
+        'last_buy_price': last_buy_price,
+        'last_buy_time': last_buy_time,
+        'trades_count': trades_count,
         'total_trades': 0,
         'start_date': datetime.now().strftime('%Y-%m-%d')
     }
@@ -145,13 +166,17 @@ def save_portfolio(portfolio):
 def check_stop_loss_take_profit(coin_name, current_price, portfolio):
     avg_price = portfolio['avg_buy_price'].get(coin_name, 0.0)
     qty = portfolio['holdings'].get(coin_name, 0.0)
+    
     if qty <= 0 or avg_price <= 0:
         return None, None
+    
     change_pct = ((current_price - avg_price) / avg_price) * 100
+    
     if change_pct <= -STOP_LOSS_PERCENT:
         return "SELL", f"⚠️ STOP-LOSS: انخفض {change_pct:.1f}% عن متوسط الشراء (${avg_price:,.0f})"
     elif change_pct >= TAKE_PROFIT_PERCENT:
         return "SELL", f"🎯 TAKE-PROFIT: ارتفع {change_pct:.1f}% عن متوسط الشراء (${avg_price:,.0f})"
+    
     return None, None
 
 def execute_paper_trade(coin_name, decision, price, portfolio, rsi):
@@ -178,10 +203,15 @@ def execute_paper_trade(coin_name, decision, price, portfolio, rsi):
             trade_action = "لا يوجد تداول (RSI مرتفع جداً للشراء)"
             return trade_action
         
+        # الفحص أ: الحد الأقصى للصفقات
         if portfolio['trades_count'].get(coin_name, 0) >= MAX_TRADES_PER_ASSET:
             rejection_reason = f"تجاوز الحد الأقصى ({MAX_TRADES_PER_ASSET} صفقة)"
+        
+        # الفحص ب: الكاش المتاح
         elif portfolio['cash'] < trade_size:
             rejection_reason = f"كاش غير كافٍ (${portfolio['cash']:.0f} < ${trade_size})"
+        
+        # الفحص ج: الوقت بين الصفقات
         else:
             last_time_str = portfolio['last_buy_time'].get(coin_name)
             if last_time_str and min_hours > 0:
@@ -190,6 +220,7 @@ def execute_paper_trade(coin_name, decision, price, portfolio, rsi):
                 if hours_since < min_hours:
                     rejection_reason = f"انتظار {min_hours}س ({urgency}) - مرت {hours_since:.0f}س فقط"
             
+            # الفحص د: الانخفاض الكافي
             if not rejection_reason:
                 last_price = portfolio['last_buy_price'].get(coin_name, 0.0)
                 if last_price > 0 and min_drop_pct > 0:
@@ -197,6 +228,7 @@ def execute_paper_trade(coin_name, decision, price, portfolio, rsi):
                     if drop_pct < min_drop_pct:
                         rejection_reason = f"انخفاض غير كافٍ ({drop_pct:.1f}% < {min_drop_pct}%) ({urgency})"
         
+        # تنفيذ الشراء
         if not rejection_reason:
             qty = trade_size / price
             portfolio['holdings'][coin_name] = portfolio['holdings'].get(coin_name, 0.0) + qty
@@ -204,6 +236,7 @@ def execute_paper_trade(coin_name, decision, price, portfolio, rsi):
             portfolio['total_trades'] += 1
             portfolio['trades_count'][coin_name] = portfolio['trades_count'].get(coin_name, 0) + 1
             
+            # تحديث متوسط سعر الشراء
             old_qty = portfolio['holdings'][coin_name] - qty
             old_avg = portfolio['avg_buy_price'].get(coin_name, 0.0)
             if old_qty > 0:
@@ -219,6 +252,7 @@ def execute_paper_trade(coin_name, decision, price, portfolio, rsi):
         else:
             trade_action = f"رُفض: {rejection_reason}"
     
+    # الفحص 3: قرار البيع العادي
     elif decision == "SELL" and portfolio['holdings'].get(coin_name, 0.0) > 0:
         qty = portfolio['holdings'][coin_name]
         sell_value = qty * price
@@ -245,22 +279,28 @@ def calculate_portfolio_value(portfolio, current_prices):
 def should_send_alert(coin, price, rsi, macd, decision, last_state):
     if coin not in last_state:
         return True, "أول تشغيل"
+    
     last = last_state[coin]
     last_price = last['price']
     last_decision = last['decision']
+    
     if decision != last_decision:
         return True, f"تغير القرار من {last_decision} إلى {decision}"
+    
     if rsi < 30 or rsi > 75:
         return True, f"RSI حرج ({rsi:.1f})"
+    
     price_change_pct = abs(price - last_price) / last_price * 100
     if price_change_pct > 3.0:
         return True, f"تغير السعر {price_change_pct:.2f}%"
+    
     last_macd = last.get('macd')
     if last_macd is not None and macd is not None:
         if last_macd < 0 and macd > 0:
             return True, "MACD تحول إيجابي"
         elif last_macd > 0 and macd < 0:
             return True, "MACD تحول سلبي"
+    
     return False, None
 
 # ============= Logging =============
@@ -294,55 +334,64 @@ def analyze():
     current_prices = {}
     new_state = {}
     
-    for coin_id, coin_name in [('bitcoin', 'BTC'), ('pax-gold', 'PAXG')]:
+    for coin_id, coin_name in COINS:
         print(f"\n--- {coin_name} ---")
         
-        coin_data = get_coin_data(coin_id)
-        price = coin_data['market_data']['current_price']['usd']
-        current_prices[coin_name] = price
-        
-        price_history = get_price_history(coin_id, days=30)
-        rsi = calculate_rsi(price_history, 14)
-        macd, ema_12, ema_26 = calculate_macd(price_history)
-        ema_9 = calculate_ema(price_history[-20:], 9) if len(price_history) >= 20 else None
-        ema_21 = calculate_ema(price_history[-30:], 21) if len(price_history) >= 30 else None
-        
-        last_rsi = last_state.get(coin_name, {}).get('rsi')
-        decision, emoji, reason, confidence = get_decision(rsi, macd, price, ema_9, last_rsi)
-        
-        trade_action = execute_paper_trade(coin_name, decision, price, portfolio, rsi)
-        
-        log_decision(coin_name, price, rsi, macd, ema_9, ema_21, decision, reason, confidence, trade_action)
-        
-        should_alert, alert_reason = should_send_alert(coin_name, price, rsi, macd, decision, last_state)
-        
-        if "رُفض" in trade_action:
-            should_alert = True
-            alert_reason = trade_action
-        if "STOP-LOSS" in trade_action or "TAKE-PROFIT" in trade_action:
-            should_alert = True
-            alert_reason = trade_action
-        
-        if should_alert:
+        try:
+            coin_data = get_coin_data(coin_id)
+            price = coin_data['market_data']['current_price']['usd']
+            current_prices[coin_name] = price
+            
+            price_history = get_price_history(coin_id, days=30)
+            rsi = calculate_rsi(price_history, 14)
+            macd, ema_12, ema_26 = calculate_macd(price_history)
+            ema_9 = calculate_ema(price_history[-20:], 9) if len(price_history) >= 20 else None
+            ema_21 = calculate_ema(price_history[-30:], 21) if len(price_history) >= 30 else None
+            
+            last_rsi = last_state.get(coin_name, {}).get('rsi')
+            decision, emoji, reason, confidence = get_decision(rsi, macd, price, ema_9, last_rsi)
+            
+            trade_action = execute_paper_trade(coin_name, decision, price, portfolio, rsi)
+            
+            log_decision(coin_name, price, rsi, macd, ema_9, ema_21, decision, reason, confidence, trade_action)
+            
+            should_alert, alert_reason = should_send_alert(coin_name, price, rsi, macd, decision, last_state)
+            
+            if "رُفض" in trade_action:
+                should_alert = True
+                alert_reason = trade_action
+            if "STOP-LOSS" in trade_action or "TAKE-PROFIT" in trade_action:
+                should_alert = True
+                alert_reason = trade_action
+            
+            if should_alert:
+                alerts.append({
+                    'name': coin_name, 'emoji': emoji, 'price': price, 'rsi': rsi,
+                    'macd': macd, 'ema_9': ema_9, 'decision': decision, 'reason': reason,
+                    'confidence': confidence, 'alert_reason': alert_reason, 'trade_action': trade_action
+                })
+            
+            new_state[coin_name] = {
+                'price': price, 'rsi': rsi, 'macd': macd, 'decision': decision
+            }
+            
+            macd_str = f"{macd:.2f}" if macd is not None else "N/A"
+            trades_count = portfolio['trades_count'].get(coin_name, 0)
+            avg_price = portfolio['avg_buy_price'].get(coin_name, 0.0)
+            tier_size, tier_hours, tier_drop, tier_label = get_opportunity_tier(rsi)
+            print(f"{coin_name}: ${price:,.0f} | RSI: {rsi:.1f} | MACD: {macd_str} | {decision}")
+            if tier_size:
+                print(f"  Tier: {tier_label} | Size: ${tier_size} | Wait: {tier_hours}h | Drop: {tier_drop}%")
+            print(f"  Trades: {trades_count}/{MAX_TRADES_PER_ASSET} | Avg: ${avg_price:,.0f}")
+            print(f"  Action: {trade_action}")
+            
+        except Exception as e:
+            print(f"⚠️ Error processing {coin_name}: {e}")
             alerts.append({
-                'name': coin_name, 'emoji': emoji, 'price': price, 'rsi': rsi,
-                'macd': macd, 'ema_9': ema_9, 'decision': decision, 'reason': reason,
-                'confidence': confidence, 'alert_reason': alert_reason, 'trade_action': trade_action
+                'name': coin_name, 'emoji': '⚠️', 'price': 0, 'rsi': 0,
+                'macd': 0, 'ema_9': 0, 'decision': 'ERROR', 'reason': str(e),
+                'confidence': 0, 'alert_reason': f"خطأ في معالجة {coin_name}", 'trade_action': 'خطأ'
             })
-        
-        new_state[coin_name] = {
-            'price': price, 'rsi': rsi, 'macd': macd, 'decision': decision
-        }
-        
-        macd_str = f"{macd:.2f}" if macd is not None else "N/A"
-        trades_count = portfolio['trades_count'].get(coin_name, 0)
-        avg_price = portfolio['avg_buy_price'].get(coin_name, 0.0)
-        tier_size, tier_hours, tier_drop, tier_label = get_opportunity_tier(rsi)
-        print(f"{coin_name}: ${price:,.0f} | RSI: {rsi:.1f} | MACD: {macd_str} | {decision}")
-        if tier_size:
-            print(f"  Tier: {tier_label} | Size: ${tier_size} | Wait: {tier_hours}h | Drop: {tier_drop}%")
-        print(f"  Trades: {trades_count}/{MAX_TRADES_PER_ASSET} | Avg: ${avg_price:,.0f}")
-        print(f"  Action: {trade_action}")
     
     save_state(new_state)
     save_portfolio(portfolio)
