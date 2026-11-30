@@ -48,21 +48,43 @@ class TelegramBot:
             print(f"Telegram error: {e}")
             return False
 
-# ============= CoinGecko API =============
-def get_coin_data(coin_id):
+# ============= CoinGecko API مع Retry Logic =============
+def get_coin_data(coin_id, retries=3):
     url = f"https://api.coingecko.com/api/v3/coins/{coin_id}"
     params = {"localization": "false", "tickers": "false", "community_data": "false", "developer_data": "false"}
-    response = requests.get(url, params=params, timeout=30)
-    response.raise_for_status()
-    return response.json()
+    
+    for attempt in range(retries):
+        try:
+            response = requests.get(url, params=params, timeout=30)
+            response.raise_for_status()
+            return response.json()
+        except requests.exceptions.HTTPError as e:
+            if response.status_code == 429 and attempt < retries - 1:
+                wait_time = 15 * (attempt + 1)
+                print(f"⚠️ Rate limit hit, waiting {wait_time}s...")
+                time.sleep(wait_time)
+            else:
+                raise
+    return None
 
-def get_price_history(coin_id, days=30):
+def get_price_history(coin_id, days=30, retries=3):
     url = f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart"
     params = {"vs_currency": "usd", "days": days}
-    response = requests.get(url, params=params, timeout=30)
-    response.raise_for_status()
-    data = response.json()
-    return [p[1] for p in data['prices']]
+    
+    for attempt in range(retries):
+        try:
+            response = requests.get(url, params=params, timeout=30)
+            response.raise_for_status()
+            data = response.json()
+            return [p[1] for p in data['prices']]
+        except requests.exceptions.HTTPError as e:
+            if response.status_code == 429 and attempt < retries - 1:
+                wait_time = 15 * (attempt + 1)
+                print(f"⚠️ Rate limit hit, waiting {wait_time}s...")
+                time.sleep(wait_time)
+            else:
+                raise
+    return None
 
 # ============= Technical Indicators =============
 def calculate_ema(prices, period):
@@ -324,17 +346,23 @@ def analyze():
     for idx, (coin_id, coin_name) in enumerate(COINS):
         print(f"\n--- {coin_name} ---")
         
-        # تأخير 5 ثوانٍ بين كل عملة لتجنب 429
+        # تأخير 10 ثوانٍ بين كل عملة لتجنب 429
         if idx > 0:
-            print(f"⏳ Waiting 5 seconds to avoid rate limit...")
-            time.sleep(5)
+            print(f"⏳ Waiting 10 seconds to avoid rate limit...")
+            time.sleep(10)
         
         try:
             coin_data = get_coin_data(coin_id)
+            if coin_data is None:
+                raise Exception("Failed to fetch coin data after retries")
+            
             price = coin_data['market_data']['current_price']['usd']
             current_prices[coin_name] = price
             
             price_history = get_price_history(coin_id, days=30)
+            if price_history is None:
+                raise Exception("Failed to fetch price history after retries")
+            
             rsi = calculate_rsi(price_history, 14)
             macd, ema_12, ema_26 = calculate_macd(price_history)
             ema_9 = calculate_ema(price_history[-20:], 9) if len(price_history) >= 20 else None
