@@ -2,6 +2,7 @@ import requests
 import os
 import csv
 import json
+import time
 from datetime import datetime, timedelta
 
 # ============= Configuration =============
@@ -14,7 +15,7 @@ PORTFOLIO_FILE = "portfolio.json"
 VIRTUAL_CASH = 1000.0
 MAX_TRADES_PER_ASSET = 5
 
-# === قائمة العملات (يمكنك إضافة المزيد هنا) ===
+# === قائمة العملات ===
 COINS = [
     ('bitcoin', 'BTC'),
     ('pax-gold', 'PAXG'),
@@ -134,7 +135,6 @@ def load_portfolio():
         with open(PORTFOLIO_FILE, 'r', encoding='utf-8') as f:
             return json.load(f)
     
-    # إنشاء محفظة افتراضية لكل العملات في COINS
     holdings = {}
     avg_buy_price = {}
     last_buy_price = {}
@@ -183,7 +183,6 @@ def execute_paper_trade(coin_name, decision, price, portfolio, rsi):
     trade_action = "لا يوجد تداول"
     rejection_reason = None
     
-    # الفحص 1: Stop-Loss / Take-Profit
     sl_tp_decision, sl_tp_reason = check_stop_loss_take_profit(coin_name, price, portfolio)
     if sl_tp_decision == "SELL" and portfolio['holdings'].get(coin_name, 0.0) > 0:
         qty = portfolio['holdings'][coin_name]
@@ -195,7 +194,6 @@ def execute_paper_trade(coin_name, decision, price, portfolio, rsi):
         trade_action = f"بيع {sl_tp_reason} @ ${price:,.0f} (قيمة: ${sell_value:,.0f})"
         return trade_action
     
-    # الفحص 2: قرار الشراء مع نظام الفرص المتدرجة
     if decision == "BUY":
         trade_size, min_hours, min_drop_pct, urgency = get_opportunity_tier(rsi)
         
@@ -203,15 +201,10 @@ def execute_paper_trade(coin_name, decision, price, portfolio, rsi):
             trade_action = "لا يوجد تداول (RSI مرتفع جداً للشراء)"
             return trade_action
         
-        # الفحص أ: الحد الأقصى للصفقات
         if portfolio['trades_count'].get(coin_name, 0) >= MAX_TRADES_PER_ASSET:
             rejection_reason = f"تجاوز الحد الأقصى ({MAX_TRADES_PER_ASSET} صفقة)"
-        
-        # الفحص ب: الكاش المتاح
         elif portfolio['cash'] < trade_size:
             rejection_reason = f"كاش غير كافٍ (${portfolio['cash']:.0f} < ${trade_size})"
-        
-        # الفحص ج: الوقت بين الصفقات
         else:
             last_time_str = portfolio['last_buy_time'].get(coin_name)
             if last_time_str and min_hours > 0:
@@ -220,7 +213,6 @@ def execute_paper_trade(coin_name, decision, price, portfolio, rsi):
                 if hours_since < min_hours:
                     rejection_reason = f"انتظار {min_hours}س ({urgency}) - مرت {hours_since:.0f}س فقط"
             
-            # الفحص د: الانخفاض الكافي
             if not rejection_reason:
                 last_price = portfolio['last_buy_price'].get(coin_name, 0.0)
                 if last_price > 0 and min_drop_pct > 0:
@@ -228,7 +220,6 @@ def execute_paper_trade(coin_name, decision, price, portfolio, rsi):
                     if drop_pct < min_drop_pct:
                         rejection_reason = f"انخفاض غير كافٍ ({drop_pct:.1f}% < {min_drop_pct}%) ({urgency})"
         
-        # تنفيذ الشراء
         if not rejection_reason:
             qty = trade_size / price
             portfolio['holdings'][coin_name] = portfolio['holdings'].get(coin_name, 0.0) + qty
@@ -236,7 +227,6 @@ def execute_paper_trade(coin_name, decision, price, portfolio, rsi):
             portfolio['total_trades'] += 1
             portfolio['trades_count'][coin_name] = portfolio['trades_count'].get(coin_name, 0) + 1
             
-            # تحديث متوسط سعر الشراء
             old_qty = portfolio['holdings'][coin_name] - qty
             old_avg = portfolio['avg_buy_price'].get(coin_name, 0.0)
             if old_qty > 0:
@@ -252,7 +242,6 @@ def execute_paper_trade(coin_name, decision, price, portfolio, rsi):
         else:
             trade_action = f"رُفض: {rejection_reason}"
     
-    # الفحص 3: قرار البيع العادي
     elif decision == "SELL" and portfolio['holdings'].get(coin_name, 0.0) > 0:
         qty = portfolio['holdings'][coin_name]
         sell_value = qty * price
@@ -275,7 +264,6 @@ def calculate_portfolio_value(portfolio, current_prices):
     pnl_pct = (total_pnl / VIRTUAL_CASH) * 100
     return total_value, total_pnl, pnl_pct
 
-# ============= Smart Alerts =============
 def should_send_alert(coin, price, rsi, macd, decision, last_state):
     if coin not in last_state:
         return True, "أول تشغيل"
@@ -303,7 +291,6 @@ def should_send_alert(coin, price, rsi, macd, decision, last_state):
     
     return False, None
 
-# ============= Logging =============
 def log_decision(coin, price, rsi, macd, ema_9, ema_21, decision, reason, confidence, trade_action):
     file_exists = os.path.isfile(LOG_FILE) and os.path.getsize(LOG_FILE) > 0
     with open(LOG_FILE, 'a', newline='', encoding='utf-8') as f:
@@ -334,8 +321,13 @@ def analyze():
     current_prices = {}
     new_state = {}
     
-    for coin_id, coin_name in COINS:
+    for idx, (coin_id, coin_name) in enumerate(COINS):
         print(f"\n--- {coin_name} ---")
+        
+        # تأخير 5 ثوانٍ بين كل عملة لتجنب 429
+        if idx > 0:
+            print(f"⏳ Waiting 5 seconds to avoid rate limit...")
+            time.sleep(5)
         
         try:
             coin_data = get_coin_data(coin_id)
