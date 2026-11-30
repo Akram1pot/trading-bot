@@ -15,11 +15,11 @@ PORTFOLIO_FILE = "portfolio.json"
 VIRTUAL_CASH = 1000.0
 MAX_TRADES_PER_ASSET = 5
 
-# === قائمة العملات (Binance symbols) ===
+# === قائمة العملات (CoinGecko IDs) ===
 COINS = [
-    ('BTCUSDT', 'BTC'),
-    ('PAXGUSDT', 'PAXG'),
-    ('ZECUSDT', 'ZEC'),
+    ('bitcoin', 'BTC'),
+    ('pax-gold', 'PAXG'),
+    ('zcash', 'ZEC'),
 ]
 
 # === نظام الفرص المتدرجة ===
@@ -48,22 +48,29 @@ class TelegramBot:
             print(f"Telegram error: {e}")
             return False
 
-# ============= Binance API (مجاني بدون حدود صارمة) =============
-def get_binance_klines(symbol, interval='1h', limit=720):
-    """جلب بيانات الشموع من Binance"""
-    url = "https://api.binance.com/api/v3/klines"
-    params = {"symbol": symbol, "interval": interval, "limit": limit}
-    response = requests.get(url, params=params, timeout=30)
-    response.raise_for_status()
-    return response.json()
-
-def get_binance_price(symbol):
-    """جلب السعر الحالي"""
-    url = "https://api.binance.com/api/v3/ticker/price"
-    params = {"symbol": symbol}
-    response = requests.get(url, params=params, timeout=30)
-    response.raise_for_status()
-    return float(response.json()['price'])
+# ============= CoinGecko API (طلب واحد فقط لكل عملة) =============
+def get_coin_market_chart(coin_id, days=30, retries=3):
+    """جلب بيانات السعر التاريخية - طلب واحد فقط"""
+    url = f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart"
+    params = {"vs_currency": "usd", "days": days}
+    
+    for attempt in range(retries):
+        try:
+            response = requests.get(url, params=params, timeout=30)
+            if response.status_code == 429:
+                wait_time = 30 * (attempt + 1)
+                print(f"⏳ Rate limit - waiting {wait_time}s...")
+                time.sleep(wait_time)
+                continue
+            response.raise_for_status()
+            data = response.json()
+            return data['prices']  # قائمة [timestamp, price]
+        except Exception as e:
+            if attempt < retries - 1:
+                time.sleep(15)
+            else:
+                raise Exception(f"Failed after {retries} attempts: {e}")
+    return None
 
 # ============= Technical Indicators =============
 def calculate_ema(prices, period):
@@ -314,7 +321,7 @@ def log_decision(coin, price, rsi, macd, ema_9, ema_21, decision, reason, confid
 
 # ============= Main Analysis =============
 def analyze():
-    print("Fetching data from Binance API...")
+    print("Fetching data from CoinGecko (1 request per coin)...")
     
     last_state = load_state()
     portfolio = load_portfolio()
@@ -322,17 +329,27 @@ def analyze():
     current_prices = {}
     new_state = {}
     
-    for symbol, coin_name in COINS:
+    for idx, (coin_id, coin_name) in enumerate(COINS):
         print(f"\n--- {coin_name} ---")
         
+        # تأخير 30 ثانية بين كل عملة (آمن تماماً لـ CoinGecko)
+        if idx > 0:
+            print(f"⏳ Waiting 30 seconds...")
+            time.sleep(30)
+        
         try:
-            # جلب السعر الحالي
-            price = get_binance_price(symbol)
+            # طلب واحد فقط: يجلب السعر الحالي + التاريخ معاً
+            prices_data = get_coin_market_chart(coin_id, days=30)
+            
+            if not prices_data or len(prices_data) == 0:
+                raise Exception("No price data returned")
+            
+            # السعر الحالي = آخر سعر في القائمة
+            price = prices_data[-1][1]
             current_prices[coin_name] = price
             
-            # جلب بيانات 30 يوم (شموع 1 ساعة = 720 شمعة)
-            klines = get_binance_klines(symbol, interval='1h', limit=720)
-            closes = [float(k[4]) for k in klines]
+            # استخراج الأسعار فقط (بدون timestamps)
+            closes = [p[1] for p in prices_data]
             
             rsi = calculate_rsi(closes, 14)
             macd, ema_12, ema_26 = calculate_macd(closes)
@@ -383,9 +400,6 @@ def analyze():
                 'macd': 0, 'ema_9': 0, 'decision': 'ERROR', 'reason': str(e),
                 'confidence': 0, 'alert_reason': f"خطأ في معالجة {coin_name}", 'trade_action': 'خطأ'
             })
-        
-        # تأخير بسيط بين العملات
-        time.sleep(1)
     
     save_state(new_state)
     save_portfolio(portfolio)
