@@ -3,7 +3,7 @@ import os
 import csv
 import json
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 
 # ============= Configuration =============
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -15,11 +15,11 @@ PORTFOLIO_FILE = "portfolio.json"
 VIRTUAL_CASH = 1000.0
 MAX_TRADES_PER_ASSET = 5
 
-# === قائمة العملات ===
+# === قائمة العملات (Binance symbols) ===
 COINS = [
-    ('bitcoin', 'BTC'),
-    ('pax-gold', 'PAXG'),
-    ('zcash', 'ZEC'),
+    ('BTCUSDT', 'BTC'),
+    ('PAXGUSDT', 'PAXG'),
+    ('ZECUSDT', 'ZEC'),
 ]
 
 # === نظام الفرص المتدرجة ===
@@ -48,43 +48,22 @@ class TelegramBot:
             print(f"Telegram error: {e}")
             return False
 
-# ============= CoinGecko API مع Retry Logic =============
-def get_coin_data(coin_id, retries=3):
-    url = f"https://api.coingecko.com/api/v3/coins/{coin_id}"
-    params = {"localization": "false", "tickers": "false", "community_data": "false", "developer_data": "false"}
-    
-    for attempt in range(retries):
-        try:
-            response = requests.get(url, params=params, timeout=30)
-            response.raise_for_status()
-            return response.json()
-        except requests.exceptions.HTTPError as e:
-            if response.status_code == 429 and attempt < retries - 1:
-                wait_time = 15 * (attempt + 1)
-                print(f"⚠️ Rate limit hit, waiting {wait_time}s...")
-                time.sleep(wait_time)
-            else:
-                raise
-    return None
+# ============= Binance API (مجاني بدون حدود صارمة) =============
+def get_binance_klines(symbol, interval='1h', limit=720):
+    """جلب بيانات الشموع من Binance"""
+    url = "https://api.binance.com/api/v3/klines"
+    params = {"symbol": symbol, "interval": interval, "limit": limit}
+    response = requests.get(url, params=params, timeout=30)
+    response.raise_for_status()
+    return response.json()
 
-def get_price_history(coin_id, days=30, retries=3):
-    url = f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart"
-    params = {"vs_currency": "usd", "days": days}
-    
-    for attempt in range(retries):
-        try:
-            response = requests.get(url, params=params, timeout=30)
-            response.raise_for_status()
-            data = response.json()
-            return [p[1] for p in data['prices']]
-        except requests.exceptions.HTTPError as e:
-            if response.status_code == 429 and attempt < retries - 1:
-                wait_time = 15 * (attempt + 1)
-                print(f"⚠️ Rate limit hit, waiting {wait_time}s...")
-                time.sleep(wait_time)
-            else:
-                raise
-    return None
+def get_binance_price(symbol):
+    """جلب السعر الحالي"""
+    url = "https://api.binance.com/api/v3/ticker/price"
+    params = {"symbol": symbol}
+    response = requests.get(url, params=params, timeout=30)
+    response.raise_for_status()
+    return float(response.json()['price'])
 
 # ============= Technical Indicators =============
 def calculate_ema(prices, period):
@@ -335,7 +314,7 @@ def log_decision(coin, price, rsi, macd, ema_9, ema_21, decision, reason, confid
 
 # ============= Main Analysis =============
 def analyze():
-    print("Fetching data and running Smart Paper Trading (Tiered)...")
+    print("Fetching data from Binance API...")
     
     last_state = load_state()
     portfolio = load_portfolio()
@@ -343,30 +322,22 @@ def analyze():
     current_prices = {}
     new_state = {}
     
-    for idx, (coin_id, coin_name) in enumerate(COINS):
+    for symbol, coin_name in COINS:
         print(f"\n--- {coin_name} ---")
         
-        # تأخير 10 ثوانٍ بين كل عملة لتجنب 429
-        if idx > 0:
-            print(f"⏳ Waiting 10 seconds to avoid rate limit...")
-            time.sleep(10)
-        
         try:
-            coin_data = get_coin_data(coin_id)
-            if coin_data is None:
-                raise Exception("Failed to fetch coin data after retries")
-            
-            price = coin_data['market_data']['current_price']['usd']
+            # جلب السعر الحالي
+            price = get_binance_price(symbol)
             current_prices[coin_name] = price
             
-            price_history = get_price_history(coin_id, days=30)
-            if price_history is None:
-                raise Exception("Failed to fetch price history after retries")
+            # جلب بيانات 30 يوم (شموع 1 ساعة = 720 شمعة)
+            klines = get_binance_klines(symbol, interval='1h', limit=720)
+            closes = [float(k[4]) for k in klines]
             
-            rsi = calculate_rsi(price_history, 14)
-            macd, ema_12, ema_26 = calculate_macd(price_history)
-            ema_9 = calculate_ema(price_history[-20:], 9) if len(price_history) >= 20 else None
-            ema_21 = calculate_ema(price_history[-30:], 21) if len(price_history) >= 30 else None
+            rsi = calculate_rsi(closes, 14)
+            macd, ema_12, ema_26 = calculate_macd(closes)
+            ema_9 = calculate_ema(closes[-20:], 9) if len(closes) >= 20 else None
+            ema_21 = calculate_ema(closes[-30:], 21) if len(closes) >= 30 else None
             
             last_rsi = last_state.get(coin_name, {}).get('rsi')
             decision, emoji, reason, confidence = get_decision(rsi, macd, price, ema_9, last_rsi)
@@ -399,10 +370,10 @@ def analyze():
             trades_count = portfolio['trades_count'].get(coin_name, 0)
             avg_price = portfolio['avg_buy_price'].get(coin_name, 0.0)
             tier_size, tier_hours, tier_drop, tier_label = get_opportunity_tier(rsi)
-            print(f"{coin_name}: ${price:,.0f} | RSI: {rsi:.1f} | MACD: {macd_str} | {decision}")
+            print(f"{coin_name}: ${price:,.2f} | RSI: {rsi:.1f} | MACD: {macd_str} | {decision}")
             if tier_size:
                 print(f"  Tier: {tier_label} | Size: ${tier_size} | Wait: {tier_hours}h | Drop: {tier_drop}%")
-            print(f"  Trades: {trades_count}/{MAX_TRADES_PER_ASSET} | Avg: ${avg_price:,.0f}")
+            print(f"  Trades: {trades_count}/{MAX_TRADES_PER_ASSET} | Avg: ${avg_price:,.2f}")
             print(f"  Action: {trade_action}")
             
         except Exception as e:
@@ -412,6 +383,9 @@ def analyze():
                 'macd': 0, 'ema_9': 0, 'decision': 'ERROR', 'reason': str(e),
                 'confidence': 0, 'alert_reason': f"خطأ في معالجة {coin_name}", 'trade_action': 'خطأ'
             })
+        
+        # تأخير بسيط بين العملات
+        time.sleep(1)
     
     save_state(new_state)
     save_portfolio(portfolio)
@@ -425,11 +399,11 @@ def analyze():
         msg_lines = [f"🚨 <b>Smart Alert & Paper Trade</b>\n{'━' * 25}"]
         
         for alert in alerts:
-            msg_lines.append(f"\n{alert['emoji']} <b>{alert['name']}:</b> ${alert['price']:,.0f}")
+            msg_lines.append(f"\n{alert['emoji']} <b>{alert['name']}:</b> ${alert['price']:,.2f}")
             macd_str = f"{alert['macd']:.2f}" if alert['macd'] is not None else "N/A"
             msg_lines.append(f"📊 RSI: {alert['rsi']:.1f} | MACD: {macd_str}")
             if alert['ema_9']:
-                msg_lines.append(f"📈 EMA 9: ${alert['ema_9']:,.0f}")
+                msg_lines.append(f"📈 EMA 9: ${alert['ema_9']:,.2f}")
             msg_lines.append(f"{alert['emoji']} Decision: {alert['decision']}")
             msg_lines.append(f"📝 Reason: {alert['reason']}")
             msg_lines.append(f"🎯 Confidence: {alert['confidence']*100:.0f}%")
