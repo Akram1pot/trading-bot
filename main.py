@@ -22,13 +22,13 @@ COINS = [
     ('zcash', 'ZEC'),
 ]
 
-# === نظام الفرص المتدرجة ===
+# === نظام الفرص المتدرجة (محدث - أوقات انتظار أقصر) ===
 OPPORTUNITY_TIERS = [
     (15,  75,  0,   0,   "طارئة 🔴"),
-    (20,  60,  6,   1,   "قوية جداً 🟠"),
-    (25,  50,  12,  2,   "قوية 🟡"),
-    (30,  50,  24,  3,   "عادية 🟢"),
-    (40,  40,  24,  3,   "خفيفة 🔵"),
+    (20,  60,  3,   1,   "قوية جداً 🟠"),
+    (25,  50,  6,   2,   "قوية 🟡"),
+    (30,  50,  12,  2,   "عادية 🟢"),
+    (35,  40,  12,  2,   "خفيفة 🔵"),
 ]
 
 STOP_LOSS_PERCENT = 8.0
@@ -48,9 +48,8 @@ class TelegramBot:
             print(f"Telegram error: {e}")
             return False
 
-# ============= CoinGecko API (طلب واحد فقط لكل عملة) =============
+# ============= CoinGecko API =============
 def get_coin_market_chart(coin_id, days=30, retries=3):
-    """جلب بيانات السعر التاريخية - طلب واحد فقط"""
     url = f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart"
     params = {"vs_currency": "usd", "days": days}
     
@@ -64,7 +63,7 @@ def get_coin_market_chart(coin_id, days=30, retries=3):
                 continue
             response.raise_for_status()
             data = response.json()
-            return data['prices']  # قائمة [timestamp, price]
+            return data['prices']
         except Exception as e:
             if attempt < retries - 1:
                 time.sleep(15)
@@ -90,7 +89,7 @@ def calculate_macd(prices):
     macd = ema_12 - ema_26
     return macd, ema_12, ema_26
 
-def calculate_rsi(prices, period=14):
+def calculate_rsi(prices, period=12):
     if len(prices) < period + 1:
         return 50.0
     gains, losses = [], []
@@ -332,26 +331,22 @@ def analyze():
     for idx, (coin_id, coin_name) in enumerate(COINS):
         print(f"\n--- {coin_name} ---")
         
-        # تأخير 30 ثانية بين كل عملة (آمن تماماً لـ CoinGecko)
         if idx > 0:
             print(f"⏳ Waiting 30 seconds...")
             time.sleep(30)
         
         try:
-            # طلب واحد فقط: يجلب السعر الحالي + التاريخ معاً
             prices_data = get_coin_market_chart(coin_id, days=30)
             
             if not prices_data or len(prices_data) == 0:
                 raise Exception("No price data returned")
             
-            # السعر الحالي = آخر سعر في القائمة
             price = prices_data[-1][1]
             current_prices[coin_name] = price
             
-            # استخراج الأسعار فقط (بدون timestamps)
             closes = [p[1] for p in prices_data]
             
-            rsi = calculate_rsi(closes, 14)
+            rsi = calculate_rsi(closes, 12)  # RSI أسرع (12 بدلاً من 14)
             macd, ema_12, ema_26 = calculate_macd(closes)
             ema_9 = calculate_ema(closes[-20:], 9) if len(closes) >= 20 else None
             ema_21 = calculate_ema(closes[-30:], 21) if len(closes) >= 30 else None
