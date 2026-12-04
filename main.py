@@ -15,14 +15,14 @@ PORTFOLIO_FILE = "portfolio.json"
 VIRTUAL_CASH = 1000.0
 MAX_TRADES_PER_ASSET = 5
 
-# === قائمة العملات (CoinGecko IDs) ===
+# === قائمة العملات ===
 COINS = [
     ('bitcoin', 'BTC'),
     ('pax-gold', 'PAXG'),
     ('zcash', 'ZEC'),
 ]
 
-# === نظام الفرص المتدرجة (محدث - أوقات انتظار أقصر) ===
+# === نظام الفرص المتدرجة ===
 OPPORTUNITY_TIERS = [
     (15,  75,  0,   0,   "طارئة 🔴"),
     (20,  60,  3,   1,   "قوية جداً 🟠"),
@@ -31,8 +31,9 @@ OPPORTUNITY_TIERS = [
     (35,  40,  12,  2,   "خفيفة 🔵"),
 ]
 
-STOP_LOSS_PERCENT = 8.0
+STOP_LOSS_PERCENT = 12.0  # أوسع من 8% إلى 12%
 TAKE_PROFIT_PERCENT = 15.0
+NO_STOP_LOSS_RSI = 20     # لا Stop-Loss عند RSI < 20
 
 # ============= Telegram Bot =============
 class TelegramBot:
@@ -170,7 +171,8 @@ def save_portfolio(portfolio):
     with open(PORTFOLIO_FILE, 'w', encoding='utf-8') as f:
         json.dump(portfolio, f, ensure_ascii=False, indent=2)
 
-def check_stop_loss_take_profit(coin_name, current_price, portfolio):
+def check_stop_loss_take_profit(coin_name, current_price, portfolio, rsi=None):
+    """Stop-Loss ذكي: لا يبيع عند RSI < 20 (تشبع بيعي = ارتداد وشيك)"""
     avg_price = portfolio['avg_buy_price'].get(coin_name, 0.0)
     qty = portfolio['holdings'].get(coin_name, 0.0)
     
@@ -179,6 +181,11 @@ def check_stop_loss_take_profit(coin_name, current_price, portfolio):
     
     change_pct = ((current_price - avg_price) / avg_price) * 100
     
+    # حماية ذكية: لا Stop-Loss عند RSI < 20 (تشبع بيعي شديد)
+    if rsi is not None and rsi < NO_STOP_LOSS_RSI:
+        return None, None
+    
+    # Stop-Loss أوسع (-12% بدلاً من -8%)
     if change_pct <= -STOP_LOSS_PERCENT:
         return "SELL", f"⚠️ STOP-LOSS: انخفض {change_pct:.1f}% عن متوسط الشراء (${avg_price:,.0f})"
     elif change_pct >= TAKE_PROFIT_PERCENT:
@@ -190,7 +197,8 @@ def execute_paper_trade(coin_name, decision, price, portfolio, rsi):
     trade_action = "لا يوجد تداول"
     rejection_reason = None
     
-    sl_tp_decision, sl_tp_reason = check_stop_loss_take_profit(coin_name, price, portfolio)
+    # الفحص 1: Stop-Loss / Take-Profit (مع RSI)
+    sl_tp_decision, sl_tp_reason = check_stop_loss_take_profit(coin_name, price, portfolio, rsi)
     if sl_tp_decision == "SELL" and portfolio['holdings'].get(coin_name, 0.0) > 0:
         qty = portfolio['holdings'][coin_name]
         sell_value = qty * price
@@ -201,6 +209,7 @@ def execute_paper_trade(coin_name, decision, price, portfolio, rsi):
         trade_action = f"بيع {sl_tp_reason} @ ${price:,.0f} (قيمة: ${sell_value:,.0f})"
         return trade_action
     
+    # الفحص 2: قرار الشراء مع نظام الفرص المتدرجة
     if decision == "BUY":
         trade_size, min_hours, min_drop_pct, urgency = get_opportunity_tier(rsi)
         
@@ -320,7 +329,7 @@ def log_decision(coin, price, rsi, macd, ema_9, ema_21, decision, reason, confid
 
 # ============= Main Analysis =============
 def analyze():
-    print("Fetching data from CoinGecko (1 request per coin)...")
+    print("Fetching data from CoinGecko (Smart Stop-Loss)...")
     
     last_state = load_state()
     portfolio = load_portfolio()
@@ -346,7 +355,7 @@ def analyze():
             
             closes = [p[1] for p in prices_data]
             
-            rsi = calculate_rsi(closes, 12)  # RSI أسرع (12 بدلاً من 14)
+            rsi = calculate_rsi(closes, 12)
             macd, ema_12, ema_26 = calculate_macd(closes)
             ema_9 = calculate_ema(closes[-20:], 9) if len(closes) >= 20 else None
             ema_21 = calculate_ema(closes[-30:], 21) if len(closes) >= 30 else None
