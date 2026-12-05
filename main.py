@@ -214,26 +214,6 @@ def calculate_portfolio_value(portfolio, current_prices):
     pnl_pct = (total_pnl / VIRTUAL_CASH) * 100
     return total_value, total_pnl, pnl_pct
 
-def should_send_alert(coin, price, rsi, decision, last_state):
-    if coin not in last_state:
-        return True, "أول تشغيل"
-    
-    last = last_state[coin]
-    last_price = last['price']
-    last_decision = last['decision']
-    
-    if decision != last_decision:
-        return True, f"تغير القرار من {last_decision} إلى {decision}"
-    
-    if rsi < 30 or rsi > 60:
-        return True, f"RSI حرج ({rsi:.1f})"
-    
-    price_change_pct = abs(price - last_price) / last_price * 100
-    if price_change_pct > 2.0:
-        return True, f"تغير السعر {price_change_pct:.2f}%"
-    
-    return False, None
-
 def log_decision(coin, price, rsi, macd, ema_9, ema_21, decision, reason, confidence, trade_action):
     file_exists = os.path.isfile(LOG_FILE) and os.path.getsize(LOG_FILE) > 0
     with open(LOG_FILE, 'a', newline='', encoding='utf-8') as f:
@@ -294,18 +274,10 @@ def analyze():
             
             log_decision(coin_name, price, rsi, macd, ema_9, ema_21, decision, "Scalping", 0.50, trade_action)
             
-            should_alert, alert_reason = should_send_alert(coin_name, price, rsi, decision, last_state)
-            
-            if "شراء" in trade_action or "بيع" in trade_action:
-                should_alert = True
-                alert_reason = trade_action
-            
-            if should_alert:
-                alerts.append({
-                    'name': coin_name, 'price': price, 'rsi': rsi,
-                    'decision': decision, 'trade_action': trade_action,
-                    'alert_reason': alert_reason
-                })
+            alerts.append({
+                'name': coin_name, 'price': price, 'rsi': rsi,
+                'decision': decision, 'trade_action': trade_action
+            })
             
             new_state[coin_name] = {
                 'price': price, 'rsi': rsi, 'macd': macd, 'decision': decision
@@ -321,30 +293,28 @@ def analyze():
     
     total_value, total_pnl, pnl_pct = calculate_portfolio_value(portfolio, current_prices)
     
-    if alerts:
-        tg = TelegramBot(TELEGRAM_TOKEN, CHAT_ID)
-        timestamp = datetime.now().strftime('%Y-%m-%d %H:%M UTC')
-        
-        msg_lines = [f"⚡ <b>Scalping Bot Alert (15m)</b>\n{'━' * 25}"]
-        
-        for alert in alerts:
-            msg_lines.append(f"\n<b>{alert['name']}:</b> ${alert['price']:,.2f}")
-            msg_lines.append(f"📊 RSI(6): {alert['rsi']:.1f}")
-            msg_lines.append(f"💼 Trade: {alert['trade_action']}")
-            msg_lines.append(f"⚡ Reason: {alert['alert_reason']}")
-        
-        pnl_emoji = "🟢" if total_pnl >= 0 else "🔴"
-        msg_lines.append(f"\n{'━' * 25}")
-        msg_lines.append(f"💰 <b>Portfolio:</b> ${total_value:,.2f}")
-        msg_lines.append(f"📈 <b>PnL:</b> {pnl_emoji} ${total_pnl:+,.2f} ({pnl_pct:+.2f}%)")
-        msg_lines.append(f"🔄 <b>Trades:</b> {portfolio['total_trades']}")
-        msg_lines.append(f"⏰ {timestamp}")
-        
-        msg = "\n".join(msg_lines)
-        tg.send(msg)
-        print(f"\n🚨 Alert sent")
-    else:
-        print("\n💤 No scalp opportunity")
+    # إرسال تقرير كامل في كل تشغيل
+    tg = TelegramBot(TELEGRAM_TOKEN, CHAT_ID)
+    timestamp = datetime.now().strftime('%Y-%m-%d %H:%M UTC')
+    
+    msg_lines = [f"⚡ <b>Scalping Bot Report (15m)</b>\n{'━' * 25}"]
+    
+    for alert in alerts:
+        emoji = "🟢" if alert['decision'] == "BUY" else ("🔴" if alert['decision'] == "SELL" else "🟡")
+        msg_lines.append(f"\n{emoji} <b>{alert['name']}:</b> ${alert['price']:,.2f}")
+        msg_lines.append(f"📊 RSI(6): {alert['rsi']:.1f}")
+        msg_lines.append(f"💼 {alert['trade_action']}")
+    
+    pnl_emoji = "🟢" if total_pnl >= 0 else "🔴"
+    msg_lines.append(f"\n{'━' * 25}")
+    msg_lines.append(f"💰 <b>Portfolio:</b> ${total_value:,.2f}")
+    msg_lines.append(f"📈 <b>PnL:</b> {pnl_emoji} ${total_pnl:+,.2f} ({pnl_pct:+.2f}%)")
+    msg_lines.append(f"🔄 <b>Trades:</b> {portfolio['total_trades']}")
+    msg_lines.append(f"⏰ {timestamp}")
+    
+    msg = "\n".join(msg_lines)
+    success = tg.send(msg)
+    print(f"\n📊 Report sent: {success}")
 
 if __name__ == "__main__":
     analyze()
