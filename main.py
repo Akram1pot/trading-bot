@@ -3,7 +3,7 @@ import os
 import csv
 import json
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 # ============= Configuration =============
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -13,7 +13,7 @@ STATE_FILE = "last_state.json"
 PORTFOLIO_FILE = "portfolio.json"
 
 VIRTUAL_CASH = 1000.0
-MAX_TRADES_PER_ASSET = 5
+MAX_TRADES_PER_ASSET = 100  # نسمح بعدد كبير من الصفقات للـ Scalping
 
 # === قائمة العملات ===
 COINS = [
@@ -22,18 +22,12 @@ COINS = [
     ('zcash', 'ZEC'),
 ]
 
-# === نظام الفرص المتدرجة ===
-OPPORTUNITY_TIERS = [
-    (15,  75,  0,   0,   "طارئة 🔴"),
-    (20,  60,  3,   1,   "قوية جداً 🟠"),
-    (25,  50,  6,   2,   "قوية 🟡"),
-    (30,  50,  12,  2,   "عادية 🟢"),
-    (35,  40,  12,  2,   "خفيفة 🔵"),
-]
-
-STOP_LOSS_PERCENT = 12.0  # أوسع من 8% إلى 12%
-TAKE_PROFIT_PERCENT = 15.0
-NO_STOP_LOSS_RSI = 20     # لا Stop-Loss عند RSI < 20
+# === إعدادات المضاربة السريعة (Scalping) ===
+SCALP_RSI_PERIOD = 6          # RSI سريع جداً (6 فترات)
+SCALP_BUY_RSI = 30            # شراء عند هبوط حاد
+SCALP_SELL_RSI = 60           # بيع عند ارتفاع بسيط (ليس 75)
+SCALP_TAKE_PROFIT_PCT = 1.5   # بيع إذا ربحنا 1.5%
+SCALP_TIME_LIMIT_HOURS = 4    # بيع إجباري بعد 4 ساعات إذا لم نربح
 
 # ============= Telegram Bot =============
 class TelegramBot:
@@ -49,10 +43,11 @@ class TelegramBot:
             print(f"Telegram error: {e}")
             return False
 
-# ============= CoinGecko API =============
-def get_coin_market_chart(coin_id, days=30, retries=3):
+# ============= CoinGecko API (15m Data) =============
+def get_coin_market_chart_15m(coin_id, days=1, retries=3):
+    """جلب بيانات 15 دقيقة لآخر 24 ساعة"""
     url = f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart"
-    params = {"vs_currency": "usd", "days": days}
+    params = {"vs_currency": "usd", "days": days, "interval": "15m"} # مفتاح الفريم الزمني
     
     for attempt in range(retries):
         try:
@@ -90,7 +85,7 @@ def calculate_macd(prices):
     macd = ema_12 - ema_26
     return macd, ema_12, ema_26
 
-def calculate_rsi(prices, period=12):
+def calculate_rsi(prices, period=6): # RSI سريع
     if len(prices) < period + 1:
         return 50.0
     gains, losses = [], []
@@ -104,27 +99,6 @@ def calculate_rsi(prices, period=12):
         return 100.0
     rs = avg_gain / avg_loss
     return 100 - (100 / (1 + rs))
-
-# ============= Smart Decision Logic =============
-def get_decision(rsi, macd, price, ema_9, last_rsi=None):
-    if rsi < 30:
-        return "BUY", "🟢", f"RSI منخفض جداً ({rsi:.1f}) - تشبع بيعي", 0.85
-    elif rsi < 35 and macd is not None and macd < -50:
-        return "BUY", "🟢", f"RSI منخفض ({rsi:.1f}) + MACD سلبي قوي", 0.75
-    elif rsi < 40 and ema_9 is not None and price < ema_9:
-        return "BUY", "🟡", f"RSI ({rsi:.1f}) + السعر تحت EMA 9", 0.65
-    elif rsi > 75:
-        return "SELL", "🔴", f"RSI مرتفع جداً ({rsi:.1f}) - تشبع شرائي", 0.85
-    elif rsi > 70 and macd is not None and macd < 0:
-        return "SELL", "🔴", f"RSI مرتفع ({rsi:.1f}) + MACD سلبي", 0.75
-    else:
-        return "HOLD", "🟡", "منطقة محايدة", 0.50
-
-def get_opportunity_tier(rsi):
-    for rsi_max, size, hours, drop, label in OPPORTUNITY_TIERS:
-        if rsi < rsi_max:
-            return size, hours, drop, label
-    return None, None, None, None
 
 # ============= State Management =============
 def load_state():
@@ -171,102 +145,69 @@ def save_portfolio(portfolio):
     with open(PORTFOLIO_FILE, 'w', encoding='utf-8') as f:
         json.dump(portfolio, f, ensure_ascii=False, indent=2)
 
-def check_stop_loss_take_profit(coin_name, current_price, portfolio, rsi=None):
-    """Stop-Loss ذكي: لا يبيع عند RSI < 20 (تشبع بيعي = ارتداد وشيك)"""
-    avg_price = portfolio['avg_buy_price'].get(coin_name, 0.0)
-    qty = portfolio['holdings'].get(coin_name, 0.0)
-    
-    if qty <= 0 or avg_price <= 0:
-        return None, None
-    
-    change_pct = ((current_price - avg_price) / avg_price) * 100
-    
-    # حماية ذكية: لا Stop-Loss عند RSI < 20 (تشبع بيعي شديد)
-    if rsi is not None and rsi < NO_STOP_LOSS_RSI:
-        return None, None
-    
-    # Stop-Loss أوسع (-12% بدلاً من -8%)
-    if change_pct <= -STOP_LOSS_PERCENT:
-        return "SELL", f"⚠️ STOP-LOSS: انخفض {change_pct:.1f}% عن متوسط الشراء (${avg_price:,.0f})"
-    elif change_pct >= TAKE_PROFIT_PERCENT:
-        return "SELL", f"🎯 TAKE-PROFIT: ارتفع {change_pct:.1f}% عن متوسط الشراء (${avg_price:,.0f})"
-    
-    return None, None
-
-def execute_paper_trade(coin_name, decision, price, portfolio, rsi):
+def execute_scalp_trade(coin_name, price, portfolio, rsi):
+    """منطق المضاربة السريعة"""
     trade_action = "لا يوجد تداول"
-    rejection_reason = None
+    current_time = datetime.now()
     
-    # الفحص 1: Stop-Loss / Take-Profit (مع RSI)
-    sl_tp_decision, sl_tp_reason = check_stop_loss_take_profit(coin_name, price, portfolio, rsi)
-    if sl_tp_decision == "SELL" and portfolio['holdings'].get(coin_name, 0.0) > 0:
-        qty = portfolio['holdings'][coin_name]
-        sell_value = qty * price
-        portfolio['cash'] += sell_value
-        portfolio['holdings'][coin_name] = 0.0
-        portfolio['avg_buy_price'][coin_name] = 0.0
-        portfolio['total_trades'] += 1
-        trade_action = f"بيع {sl_tp_reason} @ ${price:,.0f} (قيمة: ${sell_value:,.0f})"
-        return trade_action
-    
-    # الفحص 2: قرار الشراء مع نظام الفرص المتدرجة
-    if decision == "BUY":
-        trade_size, min_hours, min_drop_pct, urgency = get_opportunity_tier(rsi)
+    # 1. فحص البيع (Take Profit أو Time Stop أو RSI High)
+    qty = portfolio['holdings'].get(coin_name, 0.0)
+    if qty > 0:
+        avg_price = portfolio['avg_buy_price'][coin_name]
+        profit_pct = ((price - avg_price) / avg_price) * 100
         
-        if trade_size is None:
-            trade_action = "لا يوجد تداول (RSI مرتفع جداً للشراء)"
-            return trade_action
+        # وقت الشراء
+        last_time_str = portfolio['last_buy_time'].get(coin_name)
+        hours_held = 0
+        if last_time_str:
+            last_time = datetime.fromisoformat(last_time_str)
+            hours_held = (current_time - last_time).total_seconds() / 3600
         
-        if portfolio['trades_count'].get(coin_name, 0) >= MAX_TRADES_PER_ASSET:
-            rejection_reason = f"تجاوز الحد الأقصى ({MAX_TRADES_PER_ASSET} صفقة)"
-        elif portfolio['cash'] < trade_size:
-            rejection_reason = f"كاش غير كافٍ (${portfolio['cash']:.0f} < ${trade_size})"
-        else:
-            last_time_str = portfolio['last_buy_time'].get(coin_name)
-            if last_time_str and min_hours > 0:
-                last_time = datetime.fromisoformat(last_time_str)
-                hours_since = (datetime.now() - last_time).total_seconds() / 3600
-                if hours_since < min_hours:
-                    rejection_reason = f"انتظار {min_hours}س ({urgency}) - مرت {hours_since:.0f}س فقط"
+        # شروط البيع السريع
+        should_sell = False
+        reason = ""
+        
+        if profit_pct >= SCALP_TAKE_PROFIT_PCT:
+            should_sell = True
+            reason = f"🎯 Take Profit (+{profit_pct:.2f}%)"
+        elif rsi > SCALP_SELL_RSI:
+            should_sell = True
+            reason = f"📈 RSI مرتفع ({rsi:.1f})"
+        elif hours_held >= SCALP_TIME_LIMIT_HOURS and profit_pct > 0:
+            should_sell = True
+            reason = f"⏰ Time Stop ({hours_held:.1f}h)"
             
-            if not rejection_reason:
-                last_price = portfolio['last_buy_price'].get(coin_name, 0.0)
-                if last_price > 0 and min_drop_pct > 0:
-                    drop_pct = ((last_price - price) / last_price) * 100
-                    if drop_pct < min_drop_pct:
-                        rejection_reason = f"انخفاض غير كافٍ ({drop_pct:.1f}% < {min_drop_pct}%) ({urgency})"
-        
-        if not rejection_reason:
-            qty = trade_size / price
-            portfolio['holdings'][coin_name] = portfolio['holdings'].get(coin_name, 0.0) + qty
-            portfolio['cash'] -= trade_size
+        if should_sell:
+            sell_value = qty * price
+            portfolio['cash'] += sell_value
+            portfolio['holdings'][coin_name] = 0.0
+            portfolio['avg_buy_price'][coin_name] = 0.0
             portfolio['total_trades'] += 1
-            portfolio['trades_count'][coin_name] = portfolio['trades_count'].get(coin_name, 0) + 1
-            
-            old_qty = portfolio['holdings'][coin_name] - qty
-            old_avg = portfolio['avg_buy_price'].get(coin_name, 0.0)
-            if old_qty > 0:
-                total_value = (old_qty * old_avg) + (qty * price)
-                portfolio['avg_buy_price'][coin_name] = total_value / portfolio['holdings'][coin_name]
-            else:
-                portfolio['avg_buy_price'][coin_name] = price
-            
-            portfolio['last_buy_price'][coin_name] = price
-            portfolio['last_buy_time'][coin_name] = datetime.now().isoformat()
-            
-            trade_action = f"شراء {qty:.6f} @ ${price:,.0f} (${trade_size}) [{urgency}] (متوسط: ${portfolio['avg_buy_price'][coin_name]:,.0f})"
-        else:
-            trade_action = f"رُفض: {rejection_reason}"
-    
-    elif decision == "SELL" and portfolio['holdings'].get(coin_name, 0.0) > 0:
-        qty = portfolio['holdings'][coin_name]
-        sell_value = qty * price
-        portfolio['cash'] += sell_value
-        portfolio['holdings'][coin_name] = 0.0
-        portfolio['avg_buy_price'][coin_name] = 0.0
+            trade_action = f"بيع {reason} @ ${price:,.2f} (ربح: ${sell_value - (qty*avg_price):.2f})"
+            return trade_action
+
+    # 2. فحص الشراء (Scalp Buy)
+    if rsi < SCALP_BUY_RSI and portfolio['cash'] >= 50: # نشتري بـ 50$ في كل صفقة
+        # تحقق من عدم الشراء المتكرر في نفس الساعة
+        last_time_str = portfolio['last_buy_time'].get(coin_name)
+        if last_time_str:
+            last_time = datetime.fromisoformat(last_time_str)
+            hours_since = (current_time - last_time).total_seconds() / 3600
+            if hours_since < 1: # ننتظر ساعة على الأقل بين الصفقات
+                return "انتظار (مضاربة سابقة)"
+
+        qty_to_buy = 50 / price
+        portfolio['holdings'][coin_name] = qty_to_buy
+        portfolio['cash'] -= 50
         portfolio['total_trades'] += 1
-        trade_action = f"بيع {qty:.6f} @ ${price:,.0f} (قيمة: ${sell_value:,.0f})"
-    
+        portfolio['trades_count'][coin_name] += 1
+        portfolio['avg_buy_price'][coin_name] = price
+        portfolio['last_buy_price'][coin_name] = price
+        portfolio['last_buy_time'][coin_name] = current_time.isoformat()
+        
+        trade_action = f"شراء Scalp @ ${price:,.2f} (كمية: {qty_to_buy:.6f})"
+        return trade_action
+
     return trade_action
 
 def calculate_portfolio_value(portfolio, current_prices):
@@ -280,56 +221,9 @@ def calculate_portfolio_value(portfolio, current_prices):
     pnl_pct = (total_pnl / VIRTUAL_CASH) * 100
     return total_value, total_pnl, pnl_pct
 
-def should_send_alert(coin, price, rsi, macd, decision, last_state):
-    if coin not in last_state:
-        return True, "أول تشغيل"
-    
-    last = last_state[coin]
-    last_price = last['price']
-    last_decision = last['decision']
-    
-    if decision != last_decision:
-        return True, f"تغير القرار من {last_decision} إلى {decision}"
-    
-    if rsi < 30 or rsi > 75:
-        return True, f"RSI حرج ({rsi:.1f})"
-    
-    price_change_pct = abs(price - last_price) / last_price * 100
-    if price_change_pct > 3.0:
-        return True, f"تغير السعر {price_change_pct:.2f}%"
-    
-    last_macd = last.get('macd')
-    if last_macd is not None and macd is not None:
-        if last_macd < 0 and macd > 0:
-            return True, "MACD تحول إيجابي"
-        elif last_macd > 0 and macd < 0:
-            return True, "MACD تحول سلبي"
-    
-    return False, None
-
-def log_decision(coin, price, rsi, macd, ema_9, ema_21, decision, reason, confidence, trade_action):
-    file_exists = os.path.isfile(LOG_FILE) and os.path.getsize(LOG_FILE) > 0
-    with open(LOG_FILE, 'a', newline='', encoding='utf-8') as f:
-        writer = csv.writer(f)
-        if not file_exists:
-            writer.writerow(['timestamp', 'coin', 'price', 'rsi', 'macd', 'ema_9', 'ema_21', 'decision', 'reason', 'confidence', 'trade_action'])
-        writer.writerow([
-            datetime.now().strftime('%Y-%m-%d %H:%M UTC'),
-            coin,
-            f"${price:,.2f}",
-            f"{rsi:.2f}",
-            f"{macd:.2f}" if macd is not None else "N/A",
-            f"${ema_9:,.2f}" if ema_9 is not None else "N/A",
-            f"${ema_21:,.2f}" if ema_21 is not None else "N/A",
-            decision,
-            reason,
-            f"{confidence*100:.0f}%",
-            trade_action
-        ])
-
 # ============= Main Analysis =============
 def analyze():
-    print("Fetching data from CoinGecko (Smart Stop-Loss)...")
+    print("Running SCALPING BOT (15m timeframe)...")
     
     last_state = load_state()
     portfolio = load_portfolio()
@@ -345,65 +239,55 @@ def analyze():
             time.sleep(30)
         
         try:
-            prices_data = get_coin_market_chart(coin_id, days=30)
+            # جلب بيانات 15 دقيقة
+            prices_data = get_coin_market_chart_15m(coin_id, days=1)
             
             if not prices_data or len(prices_data) == 0:
                 raise Exception("No price data returned")
             
             price = prices_data[-1][1]
             current_prices[coin_name] = price
-            
             closes = [p[1] for p in prices_data]
             
-            rsi = calculate_rsi(closes, 12)
+            # حساب المؤشرات السريعة
+            rsi = calculate_rsi(closes, SCALP_RSI_PERIOD)
             macd, ema_12, ema_26 = calculate_macd(closes)
-            ema_9 = calculate_ema(closes[-20:], 9) if len(closes) >= 20 else None
-            ema_21 = calculate_ema(closes[-30:], 21) if len(closes) >= 30 else None
             
+            # تنفيذ المضاربة
+            trade_action = execute_scalp_trade(coin_name, price, portfolio, rsi)
+            
+            # تسجيل القرار
             last_rsi = last_state.get(coin_name, {}).get('rsi')
-            decision, emoji, reason, confidence = get_decision(rsi, macd, price, ema_9, last_rsi)
+            decision = "HOLD"
+            if "شراء" in trade_action: decision = "BUY"
+            elif "بيع" in trade_action: decision = "SELL"
             
-            trade_action = execute_paper_trade(coin_name, decision, price, portfolio, rsi)
+            # تنبيهات
+            should_alert = False
+            alert_reason = ""
             
-            log_decision(coin_name, price, rsi, macd, ema_9, ema_21, decision, reason, confidence, trade_action)
-            
-            should_alert, alert_reason = should_send_alert(coin_name, price, rsi, macd, decision, last_state)
-            
-            if "رُفض" in trade_action:
+            if "شراء" in trade_action or "بيع" in trade_action:
                 should_alert = True
                 alert_reason = trade_action
-            if "STOP-LOSS" in trade_action or "TAKE-PROFIT" in trade_action:
+            elif abs(price - last_state.get(coin_name, {}).get('price', price)) / price > 0.02: # تغير 2%
                 should_alert = True
-                alert_reason = trade_action
-            
+                alert_reason = "تغير سعر حاد"
+
             if should_alert:
                 alerts.append({
-                    'name': coin_name, 'emoji': emoji, 'price': price, 'rsi': rsi,
-                    'macd': macd, 'ema_9': ema_9, 'decision': decision, 'reason': reason,
-                    'confidence': confidence, 'alert_reason': alert_reason, 'trade_action': trade_action
+                    'name': coin_name, 'price': price, 'rsi': rsi,
+                    'decision': decision, 'trade_action': trade_action,
+                    'alert_reason': alert_reason
                 })
             
             new_state[coin_name] = {
                 'price': price, 'rsi': rsi, 'macd': macd, 'decision': decision
             }
             
-            macd_str = f"{macd:.2f}" if macd is not None else "N/A"
-            trades_count = portfolio['trades_count'].get(coin_name, 0)
-            avg_price = portfolio['avg_buy_price'].get(coin_name, 0.0)
-            tier_size, tier_hours, tier_drop, tier_label = get_opportunity_tier(rsi)
-            print(f"{coin_name}: ${price:,.2f} | RSI: {rsi:.1f} | MACD: {macd_str} | {decision}")
-            if tier_size:
-                print(f"  Tier: {tier_label} | Size: ${tier_size} | Wait: {tier_hours}h | Drop: {tier_drop}%")
-            print(f"  Trades: {trades_count}/{MAX_TRADES_PER_ASSET} | Avg: ${avg_price:,.2f}")
-            print(f"  Action: {trade_action}")
+            print(f"{coin_name}: ${price:,.2f} | RSI(6): {rsi:.1f} | {trade_action}")
             
         except Exception as e:
             print(f"⚠️ Error processing {coin_name}: {e}")
-            alerts.append({
-                'name': coin_name, 'emoji': '⚠️', 'price': 0, 'rsi': 0,
-                'macd': 0, 'ema_9': 0, 'decision': 'ERROR', 'reason': str(e),
-                'confidence': 0, 'alert_reason': f"خطأ في معالجة {coin_name}", 'trade_action': 'خطأ'
-            })
     
     save_state(new_state)
     save_portfolio(portfolio)
@@ -414,32 +298,26 @@ def analyze():
         tg = TelegramBot(TELEGRAM_TOKEN, CHAT_ID)
         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M UTC')
         
-        msg_lines = [f"🚨 <b>Smart Alert & Paper Trade</b>\n{'━' * 25}"]
+        msg_lines = [f"⚡ <b>Scalping Bot Alert (15m)</b>\n{'━' * 25}"]
         
         for alert in alerts:
-            msg_lines.append(f"\n{alert['emoji']} <b>{alert['name']}:</b> ${alert['price']:,.2f}")
-            macd_str = f"{alert['macd']:.2f}" if alert['macd'] is not None else "N/A"
-            msg_lines.append(f"📊 RSI: {alert['rsi']:.1f} | MACD: {macd_str}")
-            if alert['ema_9']:
-                msg_lines.append(f"📈 EMA 9: ${alert['ema_9']:,.2f}")
-            msg_lines.append(f"{alert['emoji']} Decision: {alert['decision']}")
-            msg_lines.append(f"📝 Reason: {alert['reason']}")
-            msg_lines.append(f"🎯 Confidence: {alert['confidence']*100:.0f}%")
+            msg_lines.append(f"\n<b>{alert['name']}:</b> ${alert['price']:,.2f}")
+            msg_lines.append(f"📊 RSI(6): {alert['rsi']:.1f}")
             msg_lines.append(f"💼 Trade: {alert['trade_action']}")
-            msg_lines.append(f"⚡ Alert: {alert['alert_reason']}")
+            msg_lines.append(f"⚡ Reason: {alert['alert_reason']}")
         
         pnl_emoji = "🟢" if total_pnl >= 0 else "🔴"
         msg_lines.append(f"\n{'━' * 25}")
-        msg_lines.append(f"💰 <b>Portfolio Value:</b> ${total_value:,.2f}")
-        msg_lines.append(f"📈 <b>Total PnL:</b> {pnl_emoji} ${total_pnl:+,.2f} ({pnl_pct:+.2f}%)")
-        msg_lines.append(f"🔄 <b>Total Trades:</b> {portfolio['total_trades']}")
+        msg_lines.append(f"💰 <b>Portfolio:</b> ${total_value:,.2f}")
+        msg_lines.append(f"📈 <b>PnL:</b> {pnl_emoji} ${total_pnl:+,.2f} ({pnl_pct:+.2f}%)")
+        msg_lines.append(f"🔄 <b>Trades:</b> {portfolio['total_trades']}")
         msg_lines.append(f"⏰ {timestamp}")
         
         msg = "\n".join(msg_lines)
-        success = tg.send(msg)
-        print(f"\n🚨 Alert sent: {success}")
+        tg.send(msg)
+        print(f"\n🚨 Alert sent")
     else:
-        print("\n💤 No alert needed - market stable")
+        print("\n💤 No scalp opportunity")
 
 if __name__ == "__main__":
     analyze()
