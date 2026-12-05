@@ -15,11 +15,11 @@ PORTFOLIO_FILE = "portfolio.json"
 VIRTUAL_CASH = 1000.0
 MAX_TRADES_PER_ASSET = 100
 
-# === قائمة العملات (CoinCap IDs) ===
+# === قائمة العملات (CoinPaprika IDs) ===
 COINS = [
-    ('bitcoin', 'BTC'),
-    ('pax-gold', 'PAXG'),
-    ('zcash', 'ZEC'),
+    ('btc-bitcoin', 'BTC'),
+    ('paxg-pax-gold', 'PAXG'),
+    ('zec-zcash', 'ZEC'),
 ]
 
 # === إعدادات المضاربة السريعة ===
@@ -43,18 +43,25 @@ class TelegramBot:
             print(f"Telegram error: {e}")
             return False
 
-# ============= CoinCap API (مجاني 100% بدون API Key) =============
-def get_coincap_price(coin_id):
+# ============= CoinPaprika API (مجاني 100% بدون API Key) =============
+def get_coinpaprika_ticker(coin_id):
     """جلب السعر الحالي"""
-    url = f"https://api.coincap.io/v2/assets/{coin_id}"
+    url = f"https://api.coinpaprika.com/v1/tickers/{coin_id}"
     for attempt in range(3):
         try:
-            print(f"  🌐 Requesting {coin_id} price (attempt {attempt+1})...")
+            print(f"  🌐 Requesting {coin_id} ticker (attempt {attempt+1})...")
             response = requests.get(url, timeout=30)
             print(f"  📡 Status: {response.status_code}")
+            
+            if response.status_code == 429:
+                wait_time = 10 * (attempt + 1)
+                print(f"  ⏳ Rate limit - waiting {wait_time}s...")
+                time.sleep(wait_time)
+                continue
+            
             response.raise_for_status()
             data = response.json()
-            price = float(data['data']['priceUsd'])
+            price = data['quotes']['USD']['price']
             print(f"  ✅ Price: ${price:,.2f}")
             return price
         except Exception as e:
@@ -65,25 +72,27 @@ def get_coincap_price(coin_id):
                 raise
     return None
 
-def get_coincap_history(coin_id, interval='m15', start=None, end=None):
-    """جلب البيانات التاريخية (15 دقيقة)"""
-    url = f"https://api.coincap.io/v2/assets/{coin_id}/history"
-    params = {"interval": interval}
-    if start:
-        params["start"] = start
-    if end:
-        params["end"] = end
+def get_coinpaprika_ohlcv(coin_id, limit=100):
+    """جلب بيانات الشموع (15 دقيقة)"""
+    url = f"https://api.coinpaprika.com/v1/ohlcv/{coin_id}"
+    params = {"limit": limit, "interval": "15m"}
     
     for attempt in range(3):
         try:
-            print(f"  🌐 Requesting {coin_id} history (attempt {attempt+1})...")
+            print(f"  🌐 Requesting {coin_id} OHLCV (attempt {attempt+1})...")
             response = requests.get(url, params=params, timeout=30)
             print(f"  📡 Status: {response.status_code}")
+            
+            if response.status_code == 429:
+                wait_time = 10 * (attempt + 1)
+                print(f"  ⏳ Rate limit - waiting {wait_time}s...")
+                time.sleep(wait_time)
+                continue
+            
             response.raise_for_status()
             data = response.json()
-            prices_data = data.get('data', [])
-            print(f"  ✅ Got {len(prices_data)} data points")
-            return prices_data
+            print(f"  ✅ Got {len(data)} candles")
+            return data
         except Exception as e:
             print(f"  ❌ Error: {e}")
             if attempt < 2:
@@ -242,7 +251,7 @@ def calculate_portfolio_value(portfolio, current_prices):
 
 # ============= Main Analysis =============
 def analyze():
-    print("Running SCALPING BOT with CoinCap API...")
+    print("Running SCALPING BOT with CoinPaprika API...")
     
     last_state = load_state()
     portfolio = load_portfolio()
@@ -254,26 +263,26 @@ def analyze():
     for idx, (coin_id, coin_name) in enumerate(COINS):
         print(f"\n--- {coin_name} ---")
         
-        # تأخير قصير بين العملات
+        # تأخير بين العملات
         if idx > 0:
-            time.sleep(3)
+            time.sleep(5)
         
         try:
             # جلب السعر الحالي
-            price = get_coincap_price(coin_id)
+            price = get_coinpaprika_ticker(coin_id)
             if price is None:
                 raise Exception("Failed to get price")
             
             current_prices[coin_name] = price
             
-            # جلب البيانات التاريخية (آخر 24 ساعة، فاصل 15 دقيقة)
-            history_data = get_coincap_history(coin_id, interval='m15')
+            # جلب بيانات الشموع (100 شمعة، 15 دقيقة)
+            ohlcv_data = get_coinpaprika_ohlcv(coin_id, limit=100)
             
-            if not history_data or len(history_data) == 0:
-                raise Exception("No history data returned")
+            if not ohlcv_data or len(ohlcv_data) == 0:
+                raise Exception("No OHLCV data returned")
             
-            # استخراج الأسعار
-            closes = [float(d['priceUsd']) for d in history_data]
+            # استخراج أسعار الإغلاق
+            closes = [candle['close'] for candle in ohlcv_data]
             
             # حساب المؤشرات
             rsi = calculate_rsi(closes, SCALP_RSI_PERIOD)
