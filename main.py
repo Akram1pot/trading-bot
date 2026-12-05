@@ -15,11 +15,11 @@ PORTFOLIO_FILE = "portfolio.json"
 VIRTUAL_CASH = 1000.0
 MAX_TRADES_PER_ASSET = 100
 
-# === قائمة العملات (CoinPaprika IDs) ===
+# === قائمة العملات ===
 COINS = [
-    ('btc-bitcoin', 'BTC'),
-    ('paxg-pax-gold', 'PAXG'),
-    ('zec-zcash', 'ZEC'),
+    ('BTCUSDT', 'BTC'),
+    ('PAXGUSDT', 'PAXG'),
+    ('ZECUSDT', 'ZEC'),
 ]
 
 # === إعدادات المضاربة السريعة ===
@@ -43,63 +43,63 @@ class TelegramBot:
             print(f"Telegram error: {e}")
             return False
 
-# ============= CoinPaprika API (مجاني 100% بدون API Key) =============
-def get_coinpaprika_ticker(coin_id):
-    """جلب السعر الحالي"""
-    url = f"https://api.coinpaprika.com/v1/tickers/{coin_id}"
-    for attempt in range(3):
-        try:
-            print(f"  🌐 Requesting {coin_id} ticker (attempt {attempt+1})...")
-            response = requests.get(url, timeout=30)
-            print(f"  📡 Status: {response.status_code}")
-            
-            if response.status_code == 429:
-                wait_time = 10 * (attempt + 1)
-                print(f"  ⏳ Rate limit - waiting {wait_time}s...")
-                time.sleep(wait_time)
-                continue
-            
-            response.raise_for_status()
-            data = response.json()
-            price = data['quotes']['USD']['price']
-            print(f"  ✅ Price: ${price:,.2f}")
-            return price
-        except Exception as e:
-            print(f"  ❌ Error: {e}")
-            if attempt < 2:
-                time.sleep(5)
-            else:
-                raise
-    return None
-
-def get_coinpaprika_ohlcv(coin_id, limit=100):
-    """جلب بيانات الشموع (15 دقيقة)"""
-    url = f"https://api.coinpaprika.com/v1/ohlcv/{coin_id}"
-    params = {"limit": limit, "interval": "15m"}
+# ============= Binance Vision API (بيانات تاريخية - لا حظر) =============
+def get_klines(symbol, interval='15m', limit=100):
+    """جلب الشموع من Binance Vision (بدون حظر)"""
+    # جرب عدة endpoints
+    endpoints = [
+        f"https://data-api.binance.vision/api/v3/klines",
+        f"https://api1.binance.com/api/v3/klines",
+        f"https://api2.binance.com/api/v3/klines",
+        f"https://api3.binance.com/api/v3/klines",
+        f"https://api4.binance.com/api/v3/klines",
+    ]
     
-    for attempt in range(3):
-        try:
-            print(f"  🌐 Requesting {coin_id} OHLCV (attempt {attempt+1})...")
-            response = requests.get(url, params=params, timeout=30)
-            print(f"  📡 Status: {response.status_code}")
-            
-            if response.status_code == 429:
-                wait_time = 10 * (attempt + 1)
-                print(f"  ⏳ Rate limit - waiting {wait_time}s...")
-                time.sleep(wait_time)
+    params = {"symbol": symbol, "interval": interval, "limit": limit}
+    
+    for endpoint in endpoints:
+        for attempt in range(2):
+            try:
+                print(f"  🌐 Trying {endpoint} for {symbol}...")
+                response = requests.get(endpoint, params=params, timeout=30)
+                print(f"  📡 Status: {response.status_code}")
+                
+                if response.status_code == 200:
+                    data = response.json()
+                    print(f"  ✅ Got {len(data)} candles from {endpoint}")
+                    return data
+                
+                if response.status_code in [429, 418]:
+                    print(f"  ⏳ Rate limit on {endpoint}")
+                    time.sleep(5)
+                    continue
+                    
+            except Exception as e:
+                print(f"  ❌ {endpoint} failed: {e}")
                 continue
-            
-            response.raise_for_status()
-            data = response.json()
-            print(f"  ✅ Got {len(data)} candles")
-            return data
-        except Exception as e:
-            print(f"  ❌ Error: {e}")
-            if attempt < 2:
-                time.sleep(5)
-            else:
-                raise
-    return None
+    
+    raise Exception(f"All endpoints failed for {symbol}")
+
+def get_price(symbol):
+    """جلب السعر الحالي"""
+    endpoints = [
+        f"https://api1.binance.com/api/v3/ticker/price",
+        f"https://api2.binance.com/api/v3/ticker/price",
+        f"https://api3.binance.com/api/v3/ticker/price",
+        f"https://data-api.binance.vision/api/v3/ticker/price",
+    ]
+    
+    params = {"symbol": symbol}
+    
+    for endpoint in endpoints:
+        try:
+            response = requests.get(endpoint, params=params, timeout=10)
+            if response.status_code == 200:
+                return float(response.json()['price'])
+        except:
+            continue
+    
+    raise Exception(f"Failed to get price for {symbol}")
 
 # ============= Technical Indicators =============
 def calculate_ema(prices, period):
@@ -251,7 +251,7 @@ def calculate_portfolio_value(portfolio, current_prices):
 
 # ============= Main Analysis =============
 def analyze():
-    print("Running SCALPING BOT with CoinPaprika API...")
+    print("Running SCALPING BOT with Binance Vision API...")
     
     last_state = load_state()
     portfolio = load_portfolio()
@@ -260,29 +260,26 @@ def analyze():
     new_state = {}
     errors = []
     
-    for idx, (coin_id, coin_name) in enumerate(COINS):
+    for idx, (symbol, coin_name) in enumerate(COINS):
         print(f"\n--- {coin_name} ---")
         
         # تأخير بين العملات
         if idx > 0:
-            time.sleep(5)
+            time.sleep(3)
         
         try:
-            # جلب السعر الحالي
-            price = get_coinpaprika_ticker(coin_id)
-            if price is None:
-                raise Exception("Failed to get price")
+            # جلب الشموع (100 شمعة 15 دقيقة)
+            klines = get_klines(symbol, interval='15m', limit=100)
             
+            if not klines or len(klines) == 0:
+                raise Exception("No klines data returned")
+            
+            # استخراج أسعار الإغلاق (index 4 في kline)
+            closes = [float(k[4]) for k in klines]
+            
+            # السعر الحالي = آخر سعر إغلاق
+            price = closes[-1]
             current_prices[coin_name] = price
-            
-            # جلب بيانات الشموع (100 شمعة، 15 دقيقة)
-            ohlcv_data = get_coinpaprika_ohlcv(coin_id, limit=100)
-            
-            if not ohlcv_data or len(ohlcv_data) == 0:
-                raise Exception("No OHLCV data returned")
-            
-            # استخراج أسعار الإغلاق
-            closes = [candle['close'] for candle in ohlcv_data]
             
             # حساب المؤشرات
             rsi = calculate_rsi(closes, SCALP_RSI_PERIOD)
@@ -332,7 +329,6 @@ def analyze():
     
     msg_lines = [f"⚡ <b>Scalping Bot Report (15m)</b>\n{'━' * 25}"]
     
-    # عرض بيانات العملات
     for report in coin_reports:
         if report.get('error'):
             msg_lines.append(f"\n⚠️ <b>{report['name']}:</b> خطأ - {report['error'][:60]}")
@@ -342,7 +338,6 @@ def analyze():
             msg_lines.append(f"📊 RSI(6): {report['rsi']:.1f}")
             msg_lines.append(f"💼 {report['trade_action']}")
     
-    # عرض الأخطاء
     if errors:
         msg_lines.append(f"\n{'━' * 25}")
         msg_lines.append(f"⚠️ <b>Errors:</b>")
