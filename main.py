@@ -15,12 +15,14 @@ PORTFOLIO_FILE = "portfolio.json"
 VIRTUAL_CASH = 1000.0
 MAX_TRADES_PER_ASSET = 100
 
+# === قائمة العملات (Binance symbols) ===
 COINS = [
-    ('bitcoin', 'BTC'),
-    ('pax-gold', 'PAXG'),
-    ('zcash', 'ZEC'),
+    ('BTCUSDT', 'BTC'),
+    ('PAXGUSDT', 'PAXG'),
+    ('ZECUSDT', 'ZEC'),
 ]
 
+# === إعدادات المضاربة السريعة ===
 SCALP_RSI_PERIOD = 6
 SCALP_BUY_RSI = 30
 SCALP_SELL_RSI = 60
@@ -41,45 +43,43 @@ class TelegramBot:
             print(f"Telegram error: {e}")
             return False
 
-# ============= CoinGecko API =============
-def get_coin_market_chart_15m(coin_id, days=1, retries=3):
-    url = f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart"
-    params = {"vs_currency": "usd", "days": days, "interval": "15m"}
+# ============= Binance API (مجاني بدون حدود) =============
+def get_binance_klines(symbol, interval='15m', limit=100):
+    """جلب بيانات الشموع من Binance"""
+    url = "https://api.binance.com/api/v3/klines"
+    params = {"symbol": symbol, "interval": interval, "limit": limit}
     
-    for attempt in range(retries):
+    for attempt in range(3):
         try:
-            print(f"  🌐 Requesting {coin_id} (attempt {attempt+1})...")
+            print(f"  🌐 Requesting {symbol} {interval} (attempt {attempt+1})...")
             response = requests.get(url, params=params, timeout=30)
             print(f"  📡 Status: {response.status_code}")
             
-            if response.status_code == 429:
-                wait_time = 30 * (attempt + 1)
+            if response.status_code == 418 or response.status_code == 429:
+                wait_time = 10 * (attempt + 1)
                 print(f"  ⏳ Rate limit - waiting {wait_time}s...")
                 time.sleep(wait_time)
                 continue
             
             response.raise_for_status()
             data = response.json()
-            
-            if 'prices' not in data:
-                raise Exception(f"No 'prices' key in response. Keys: {list(data.keys())}")
-            
-            print(f"  ✅ Got {len(data['prices'])} price points")
-            return data['prices']
-            
-        except requests.exceptions.HTTPError as e:
-            print(f"  ❌ HTTP Error: {e}")
-            if attempt < retries - 1:
-                time.sleep(15)
-            else:
-                raise
+            print(f"  ✅ Got {len(data)} candles")
+            return data
         except Exception as e:
             print(f"  ❌ Error: {e}")
-            if attempt < retries - 1:
-                time.sleep(15)
+            if attempt < 2:
+                time.sleep(10)
             else:
                 raise
     return None
+
+def get_binance_price(symbol):
+    """جلب السعر الحالي"""
+    url = "https://api.binance.com/api/v3/ticker/price"
+    params = {"symbol": symbol}
+    response = requests.get(url, params=params, timeout=10)
+    response.raise_for_status()
+    return float(response.json()['price'])
 
 # ============= Technical Indicators =============
 def calculate_ema(prices, period):
@@ -231,7 +231,7 @@ def calculate_portfolio_value(portfolio, current_prices):
 
 # ============= Main Analysis =============
 def analyze():
-    print("Running SCALPING BOT (15m timeframe)...")
+    print("Running SCALPING BOT with Binance API...")
     
     last_state = load_state()
     portfolio = load_portfolio()
@@ -240,28 +240,34 @@ def analyze():
     new_state = {}
     errors = []
     
-    for idx, (coin_id, coin_name) in enumerate(COINS):
+    for idx, (symbol, coin_name) in enumerate(COINS):
         print(f"\n--- {coin_name} ---")
         
+        # تأخير قصير بين العملات
         if idx > 0:
-            print(f"⏳ Waiting 30 seconds...")
-            time.sleep(30)
+            time.sleep(2)
         
         try:
-            prices_data = get_coin_market_chart_15m(coin_id, days=1)
+            # جلب بيانات 100 شمعة 15m (آخر 25 ساعة)
+            klines = get_binance_klines(symbol, interval='15m', limit=100)
             
-            if not prices_data or len(prices_data) == 0:
-                raise Exception("No price data returned")
+            if not klines or len(klines) == 0:
+                raise Exception("No klines data returned")
             
-            price = prices_data[-1][1]
+            # استخراج أسعار الإغلاق
+            closes = [float(k[4]) for k in klines]
+            
+            # السعر الحالي = آخر سعر إغلاق
+            price = closes[-1]
             current_prices[coin_name] = price
-            closes = [p[1] for p in prices_data]
             
+            # حساب المؤشرات
             rsi = calculate_rsi(closes, SCALP_RSI_PERIOD)
             macd, ema_12, ema_26 = calculate_macd(closes)
             ema_9 = calculate_ema(closes[-20:], 9) if len(closes) >= 20 else None
             ema_21 = calculate_ema(closes[-30:], 21) if len(closes) >= 30 else None
             
+            # تنفيذ المضاربة
             trade_action = execute_scalp_trade(coin_name, price, portfolio, rsi)
             
             decision = "HOLD"
@@ -306,14 +312,14 @@ def analyze():
     # عرض بيانات العملات
     for report in coin_reports:
         if report.get('error'):
-            msg_lines.append(f"\n⚠️ <b>{report['name']}:</b> خطأ - {report['error'][:50]}")
+            msg_lines.append(f"\n⚠️ <b>{report['name']}:</b> خطأ - {report['error'][:60]}")
         else:
             emoji = "🟢" if report['decision'] == "BUY" else ("🔴" if report['decision'] == "SELL" else "🟡")
             msg_lines.append(f"\n{emoji} <b>{report['name']}:</b> ${report['price']:,.2f}")
             msg_lines.append(f"📊 RSI(6): {report['rsi']:.1f}")
             msg_lines.append(f"💼 {report['trade_action']}")
     
-    # عرض الأخطاء العامة إن وجدت
+    # عرض الأخطاء
     if errors:
         msg_lines.append(f"\n{'━' * 25}")
         msg_lines.append(f"⚠️ <b>Errors:</b>")
@@ -330,7 +336,6 @@ def analyze():
     msg = "\n".join(msg_lines)
     success = tg.send(msg)
     print(f"\n📊 Report sent: {success}")
-    print(f"Message length: {len(msg)} chars")
 
 if __name__ == "__main__":
     analyze()
