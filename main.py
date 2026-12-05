@@ -15,11 +15,11 @@ PORTFOLIO_FILE = "portfolio.json"
 VIRTUAL_CASH = 1000.0
 MAX_TRADES_PER_ASSET = 100
 
-# === قائمة العملات (CryptoCompare symbols) ===
+# === قائمة العملات (CoinCap IDs) ===
 COINS = [
-    ('BTC', 'USD', 'BTC'),
-    ('PAXG', 'USD', 'PAXG'),
-    ('ZEC', 'USD', 'ZEC'),
+    ('bitcoin', 'BTC'),
+    ('pax-gold', 'PAXG'),
+    ('zcash', 'ZEC'),
 ]
 
 # === إعدادات المضاربة السريعة ===
@@ -43,55 +43,54 @@ class TelegramBot:
             print(f"Telegram error: {e}")
             return False
 
-# ============= CryptoCompare API (مجاني بدون حدود) =============
-def get_cryptocompare_ohlcv(from_symbol, to_symbol, limit=100, aggregate=1):
-    """جلب بيانات الشموع من CryptoCompare"""
-    url = "https://min-api.cryptocompare.com/data/v2/histominute"
-    params = {
-        "fsym": from_symbol,
-        "tsym": to_symbol,
-        "limit": limit,
-        "aggregate": aggregate  # 1 = 1 دقيقة، 15 = 15 دقيقة
-    }
-    
+# ============= CoinCap API (مجاني 100% بدون API Key) =============
+def get_coincap_price(coin_id):
+    """جلب السعر الحالي"""
+    url = f"https://api.coincap.io/v2/assets/{coin_id}"
     for attempt in range(3):
         try:
-            print(f"  🌐 Requesting {from_symbol}/{to_symbol} (attempt {attempt+1})...")
-            response = requests.get(url, params=params, timeout=30)
+            print(f"  🌐 Requesting {coin_id} price (attempt {attempt+1})...")
+            response = requests.get(url, timeout=30)
             print(f"  📡 Status: {response.status_code}")
-            
-            if response.status_code == 429:
-                wait_time = 10 * (attempt + 1)
-                print(f"  ⏳ Rate limit - waiting {wait_time}s...")
-                time.sleep(wait_time)
-                continue
-            
             response.raise_for_status()
             data = response.json()
-            
-            if data.get('Response') != 'Success':
-                raise Exception(f"API Error: {data.get('Message', 'Unknown error')}")
-            
-            candles = data['Data']['Data']
-            print(f"  ✅ Got {len(candles)} candles")
-            return candles
-            
+            price = float(data['data']['priceUsd'])
+            print(f"  ✅ Price: ${price:,.2f}")
+            return price
         except Exception as e:
             print(f"  ❌ Error: {e}")
             if attempt < 2:
-                time.sleep(10)
+                time.sleep(5)
             else:
                 raise
     return None
 
-def get_cryptocompare_price(from_symbol, to_symbol):
-    """جلب السعر الحالي"""
-    url = "https://min-api.cryptocompare.com/data/price"
-    params = {"fsym": from_symbol, "tsyms": to_symbol}
-    response = requests.get(url, params=params, timeout=10)
-    response.raise_for_status()
-    data = response.json()
-    return data[to_symbol]
+def get_coincap_history(coin_id, interval='m15', start=None, end=None):
+    """جلب البيانات التاريخية (15 دقيقة)"""
+    url = f"https://api.coincap.io/v2/assets/{coin_id}/history"
+    params = {"interval": interval}
+    if start:
+        params["start"] = start
+    if end:
+        params["end"] = end
+    
+    for attempt in range(3):
+        try:
+            print(f"  🌐 Requesting {coin_id} history (attempt {attempt+1})...")
+            response = requests.get(url, params=params, timeout=30)
+            print(f"  📡 Status: {response.status_code}")
+            response.raise_for_status()
+            data = response.json()
+            prices_data = data.get('data', [])
+            print(f"  ✅ Got {len(prices_data)} data points")
+            return prices_data
+        except Exception as e:
+            print(f"  ❌ Error: {e}")
+            if attempt < 2:
+                time.sleep(5)
+            else:
+                raise
+    return None
 
 # ============= Technical Indicators =============
 def calculate_ema(prices, period):
@@ -149,7 +148,7 @@ def load_portfolio():
     last_buy_time = {}
     trades_count = {}
     
-    for _, _, coin_name in COINS:
+    for _, coin_name in COINS:
         holdings[coin_name] = 0.0
         avg_buy_price[coin_name] = 0.0
         last_buy_price[coin_name] = 0.0
@@ -243,7 +242,7 @@ def calculate_portfolio_value(portfolio, current_prices):
 
 # ============= Main Analysis =============
 def analyze():
-    print("Running SCALPING BOT with CryptoCompare API...")
+    print("Running SCALPING BOT with CoinCap API...")
     
     last_state = load_state()
     portfolio = load_portfolio()
@@ -252,26 +251,29 @@ def analyze():
     new_state = {}
     errors = []
     
-    for idx, (from_symbol, to_symbol, coin_name) in enumerate(COINS):
+    for idx, (coin_id, coin_name) in enumerate(COINS):
         print(f"\n--- {coin_name} ---")
         
         # تأخير قصير بين العملات
         if idx > 0:
-            time.sleep(2)
+            time.sleep(3)
         
         try:
-            # جلب بيانات 100 شمعة (15 دقيقة)
-            candles = get_cryptocompare_ohlcv(from_symbol, to_symbol, limit=100, aggregate=15)
+            # جلب السعر الحالي
+            price = get_coincap_price(coin_id)
+            if price is None:
+                raise Exception("Failed to get price")
             
-            if not candles or len(candles) == 0:
-                raise Exception("No candles data returned")
-            
-            # استخراج أسعار الإغلاق
-            closes = [candle['close'] for candle in candles]
-            
-            # السعر الحالي = آخر سعر إغلاق
-            price = closes[-1]
             current_prices[coin_name] = price
+            
+            # جلب البيانات التاريخية (آخر 24 ساعة، فاصل 15 دقيقة)
+            history_data = get_coincap_history(coin_id, interval='m15')
+            
+            if not history_data or len(history_data) == 0:
+                raise Exception("No history data returned")
+            
+            # استخراج الأسعار
+            closes = [float(d['priceUsd']) for d in history_data]
             
             # حساب المؤشرات
             rsi = calculate_rsi(closes, SCALP_RSI_PERIOD)
