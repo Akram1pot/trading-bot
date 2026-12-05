@@ -3,7 +3,7 @@ import os
 import csv
 import json
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 
 # ============= Configuration =============
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -15,14 +15,12 @@ PORTFOLIO_FILE = "portfolio.json"
 VIRTUAL_CASH = 1000.0
 MAX_TRADES_PER_ASSET = 100
 
-# === قائمة العملات ===
 COINS = [
     ('bitcoin', 'BTC'),
     ('pax-gold', 'PAXG'),
     ('zcash', 'ZEC'),
 ]
 
-# === إعدادات المضاربة السريعة (Scalping) ===
 SCALP_RSI_PERIOD = 6
 SCALP_BUY_RSI = 30
 SCALP_SELL_RSI = 60
@@ -43,27 +41,44 @@ class TelegramBot:
             print(f"Telegram error: {e}")
             return False
 
-# ============= CoinGecko API (15m Data) =============
+# ============= CoinGecko API =============
 def get_coin_market_chart_15m(coin_id, days=1, retries=3):
     url = f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart"
     params = {"vs_currency": "usd", "days": days, "interval": "15m"}
     
     for attempt in range(retries):
         try:
+            print(f"  🌐 Requesting {coin_id} (attempt {attempt+1})...")
             response = requests.get(url, params=params, timeout=30)
+            print(f"  📡 Status: {response.status_code}")
+            
             if response.status_code == 429:
                 wait_time = 30 * (attempt + 1)
-                print(f"⏳ Rate limit - waiting {wait_time}s...")
+                print(f"  ⏳ Rate limit - waiting {wait_time}s...")
                 time.sleep(wait_time)
                 continue
+            
             response.raise_for_status()
             data = response.json()
+            
+            if 'prices' not in data:
+                raise Exception(f"No 'prices' key in response. Keys: {list(data.keys())}")
+            
+            print(f"  ✅ Got {len(data['prices'])} price points")
             return data['prices']
-        except Exception as e:
+            
+        except requests.exceptions.HTTPError as e:
+            print(f"  ❌ HTTP Error: {e}")
             if attempt < retries - 1:
                 time.sleep(15)
             else:
-                raise Exception(f"Failed after {retries} attempts: {e}")
+                raise
+        except Exception as e:
+            print(f"  ❌ Error: {e}")
+            if attempt < retries - 1:
+                time.sleep(15)
+            else:
+                raise
     return None
 
 # ============= Technical Indicators =============
@@ -214,35 +229,16 @@ def calculate_portfolio_value(portfolio, current_prices):
     pnl_pct = (total_pnl / VIRTUAL_CASH) * 100
     return total_value, total_pnl, pnl_pct
 
-def log_decision(coin, price, rsi, macd, ema_9, ema_21, decision, reason, confidence, trade_action):
-    file_exists = os.path.isfile(LOG_FILE) and os.path.getsize(LOG_FILE) > 0
-    with open(LOG_FILE, 'a', newline='', encoding='utf-8') as f:
-        writer = csv.writer(f)
-        if not file_exists:
-            writer.writerow(['timestamp', 'coin', 'price', 'rsi', 'macd', 'ema_9', 'ema_21', 'decision', 'reason', 'confidence', 'trade_action'])
-        writer.writerow([
-            datetime.now().strftime('%Y-%m-%d %H:%M UTC'),
-            coin,
-            f"${price:,.2f}",
-            f"{rsi:.2f}",
-            f"{macd:.2f}" if macd is not None else "N/A",
-            f"${ema_9:,.2f}" if ema_9 is not None else "N/A",
-            f"${ema_21:,.2f}" if ema_21 is not None else "N/A",
-            decision,
-            reason,
-            f"{confidence*100:.0f}%",
-            trade_action
-        ])
-
 # ============= Main Analysis =============
 def analyze():
     print("Running SCALPING BOT (15m timeframe)...")
     
     last_state = load_state()
     portfolio = load_portfolio()
-    alerts = []
+    coin_reports = []
     current_prices = {}
     new_state = {}
+    errors = []
     
     for idx, (coin_id, coin_name) in enumerate(COINS):
         print(f"\n--- {coin_name} ---")
@@ -272,38 +268,57 @@ def analyze():
             if "شراء" in trade_action: decision = "BUY"
             elif "بيع" in trade_action: decision = "SELL"
             
-            log_decision(coin_name, price, rsi, macd, ema_9, ema_21, decision, "Scalping", 0.50, trade_action)
-            
-            alerts.append({
-                'name': coin_name, 'price': price, 'rsi': rsi,
-                'decision': decision, 'trade_action': trade_action
+            coin_reports.append({
+                'name': coin_name, 
+                'price': price, 
+                'rsi': rsi,
+                'decision': decision, 
+                'trade_action': trade_action,
+                'error': None
             })
             
             new_state[coin_name] = {
                 'price': price, 'rsi': rsi, 'macd': macd, 'decision': decision
             }
             
-            print(f"{coin_name}: ${price:,.2f} | RSI(6): {rsi:.1f} | {trade_action}")
+            print(f"✅ {coin_name}: ${price:,.2f} | RSI(6): {rsi:.1f} | {trade_action}")
             
         except Exception as e:
-            print(f"⚠️ Error processing {coin_name}: {e}")
+            error_msg = str(e)
+            print(f"❌ Error processing {coin_name}: {error_msg}")
+            errors.append(f"{coin_name}: {error_msg}")
+            coin_reports.append({
+                'name': coin_name,
+                'error': error_msg
+            })
     
     save_state(new_state)
     save_portfolio(portfolio)
     
     total_value, total_pnl, pnl_pct = calculate_portfolio_value(portfolio, current_prices)
     
-    # إرسال تقرير كامل في كل تشغيل
+    # بناء الرسالة
     tg = TelegramBot(TELEGRAM_TOKEN, CHAT_ID)
     timestamp = datetime.now().strftime('%Y-%m-%d %H:%M UTC')
     
     msg_lines = [f"⚡ <b>Scalping Bot Report (15m)</b>\n{'━' * 25}"]
     
-    for alert in alerts:
-        emoji = "🟢" if alert['decision'] == "BUY" else ("🔴" if alert['decision'] == "SELL" else "🟡")
-        msg_lines.append(f"\n{emoji} <b>{alert['name']}:</b> ${alert['price']:,.2f}")
-        msg_lines.append(f"📊 RSI(6): {alert['rsi']:.1f}")
-        msg_lines.append(f"💼 {alert['trade_action']}")
+    # عرض بيانات العملات
+    for report in coin_reports:
+        if report.get('error'):
+            msg_lines.append(f"\n⚠️ <b>{report['name']}:</b> خطأ - {report['error'][:50]}")
+        else:
+            emoji = "🟢" if report['decision'] == "BUY" else ("🔴" if report['decision'] == "SELL" else "🟡")
+            msg_lines.append(f"\n{emoji} <b>{report['name']}:</b> ${report['price']:,.2f}")
+            msg_lines.append(f"📊 RSI(6): {report['rsi']:.1f}")
+            msg_lines.append(f"💼 {report['trade_action']}")
+    
+    # عرض الأخطاء العامة إن وجدت
+    if errors:
+        msg_lines.append(f"\n{'━' * 25}")
+        msg_lines.append(f"⚠️ <b>Errors:</b>")
+        for err in errors:
+            msg_lines.append(f"  • {err[:80]}")
     
     pnl_emoji = "🟢" if total_pnl >= 0 else "🔴"
     msg_lines.append(f"\n{'━' * 25}")
@@ -315,6 +330,7 @@ def analyze():
     msg = "\n".join(msg_lines)
     success = tg.send(msg)
     print(f"\n📊 Report sent: {success}")
+    print(f"Message length: {len(msg)} chars")
 
 if __name__ == "__main__":
     analyze()
