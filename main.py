@@ -15,11 +15,11 @@ PORTFOLIO_FILE = "portfolio.json"
 VIRTUAL_CASH = 1000.0
 MAX_TRADES_PER_ASSET = 100
 
-# === قائمة العملات (Binance symbols) ===
+# === قائمة العملات (CryptoCompare symbols) ===
 COINS = [
-    ('BTCUSDT', 'BTC'),
-    ('PAXGUSDT', 'PAXG'),
-    ('ZECUSDT', 'ZEC'),
+    ('BTC', 'USD', 'BTC'),
+    ('PAXG', 'USD', 'PAXG'),
+    ('ZEC', 'USD', 'ZEC'),
 ]
 
 # === إعدادات المضاربة السريعة ===
@@ -43,19 +43,24 @@ class TelegramBot:
             print(f"Telegram error: {e}")
             return False
 
-# ============= Binance API (مجاني بدون حدود) =============
-def get_binance_klines(symbol, interval='15m', limit=100):
-    """جلب بيانات الشموع من Binance"""
-    url = "https://api.binance.com/api/v3/klines"
-    params = {"symbol": symbol, "interval": interval, "limit": limit}
+# ============= CryptoCompare API (مجاني بدون حدود) =============
+def get_cryptocompare_ohlcv(from_symbol, to_symbol, limit=100, aggregate=1):
+    """جلب بيانات الشموع من CryptoCompare"""
+    url = "https://min-api.cryptocompare.com/data/v2/histominute"
+    params = {
+        "fsym": from_symbol,
+        "tsym": to_symbol,
+        "limit": limit,
+        "aggregate": aggregate  # 1 = 1 دقيقة، 15 = 15 دقيقة
+    }
     
     for attempt in range(3):
         try:
-            print(f"  🌐 Requesting {symbol} {interval} (attempt {attempt+1})...")
+            print(f"  🌐 Requesting {from_symbol}/{to_symbol} (attempt {attempt+1})...")
             response = requests.get(url, params=params, timeout=30)
             print(f"  📡 Status: {response.status_code}")
             
-            if response.status_code == 418 or response.status_code == 429:
+            if response.status_code == 429:
                 wait_time = 10 * (attempt + 1)
                 print(f"  ⏳ Rate limit - waiting {wait_time}s...")
                 time.sleep(wait_time)
@@ -63,8 +68,14 @@ def get_binance_klines(symbol, interval='15m', limit=100):
             
             response.raise_for_status()
             data = response.json()
-            print(f"  ✅ Got {len(data)} candles")
-            return data
+            
+            if data.get('Response') != 'Success':
+                raise Exception(f"API Error: {data.get('Message', 'Unknown error')}")
+            
+            candles = data['Data']['Data']
+            print(f"  ✅ Got {len(candles)} candles")
+            return candles
+            
         except Exception as e:
             print(f"  ❌ Error: {e}")
             if attempt < 2:
@@ -73,13 +84,14 @@ def get_binance_klines(symbol, interval='15m', limit=100):
                 raise
     return None
 
-def get_binance_price(symbol):
+def get_cryptocompare_price(from_symbol, to_symbol):
     """جلب السعر الحالي"""
-    url = "https://api.binance.com/api/v3/ticker/price"
-    params = {"symbol": symbol}
+    url = "https://min-api.cryptocompare.com/data/price"
+    params = {"fsym": from_symbol, "tsyms": to_symbol}
     response = requests.get(url, params=params, timeout=10)
     response.raise_for_status()
-    return float(response.json()['price'])
+    data = response.json()
+    return data[to_symbol]
 
 # ============= Technical Indicators =============
 def calculate_ema(prices, period):
@@ -137,7 +149,7 @@ def load_portfolio():
     last_buy_time = {}
     trades_count = {}
     
-    for _, coin_name in COINS:
+    for _, _, coin_name in COINS:
         holdings[coin_name] = 0.0
         avg_buy_price[coin_name] = 0.0
         last_buy_price[coin_name] = 0.0
@@ -231,7 +243,7 @@ def calculate_portfolio_value(portfolio, current_prices):
 
 # ============= Main Analysis =============
 def analyze():
-    print("Running SCALPING BOT with Binance API...")
+    print("Running SCALPING BOT with CryptoCompare API...")
     
     last_state = load_state()
     portfolio = load_portfolio()
@@ -240,7 +252,7 @@ def analyze():
     new_state = {}
     errors = []
     
-    for idx, (symbol, coin_name) in enumerate(COINS):
+    for idx, (from_symbol, to_symbol, coin_name) in enumerate(COINS):
         print(f"\n--- {coin_name} ---")
         
         # تأخير قصير بين العملات
@@ -248,14 +260,14 @@ def analyze():
             time.sleep(2)
         
         try:
-            # جلب بيانات 100 شمعة 15m (آخر 25 ساعة)
-            klines = get_binance_klines(symbol, interval='15m', limit=100)
+            # جلب بيانات 100 شمعة (15 دقيقة)
+            candles = get_cryptocompare_ohlcv(from_symbol, to_symbol, limit=100, aggregate=15)
             
-            if not klines or len(klines) == 0:
-                raise Exception("No klines data returned")
+            if not candles or len(candles) == 0:
+                raise Exception("No candles data returned")
             
             # استخراج أسعار الإغلاق
-            closes = [float(k[4]) for k in klines]
+            closes = [candle['close'] for candle in candles]
             
             # السعر الحالي = آخر سعر إغلاق
             price = closes[-1]
