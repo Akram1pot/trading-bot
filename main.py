@@ -15,21 +15,21 @@ PORTFOLIO_FILE = "portfolio.json"
 VIRTUAL_CASH = 1000.0
 MAX_TRADES_PER_ASSET = 100
 
-# === قائمة العملات ===
 COINS = [
     ('BTCUSDT', 'BTC'),
     ('PAXGUSDT', 'PAXG'),
     ('ZECUSDT', 'ZEC'),
 ]
 
-# === إعدادات المضاربة المحسّنة ===
+# === إعدادات المضاربة المحسّنة (تصحيح منطق البيع) ===
 SCALP_RSI_PERIOD = 6
-SCALP_BUY_RSI = 30
-SCALP_SELL_RSI = 60
-SCALP_TAKE_PROFIT_PCT = 3.0  # زيادة من 1.5% إلى 3%
-SCALP_STOP_LOSS_PCT = -3.0    # إضافة Stop Loss -3%
-SCALP_TIME_LIMIT_HOURS = 4
-TRADE_SIZE = 30  # تقليل من $50 إلى $30
+SCALP_BUY_RSI = 25              # شراء فقط عند تشبع بيعي حقيقي
+SCALP_SELL_RSI = 75             # رفع من 60 إلى 75
+SCALP_MIN_PROFIT_PCT = 1.0      # لا تبيع بـ RSI إلا إذا الربح >= 1%
+SCALP_TAKE_PROFIT_PCT = 3.0     # الهدف الرئيسي
+SCALP_STOP_LOSS_PCT = -3.0
+SCALP_TIME_LIMIT_HOURS = 6      # زيادة من 4 إلى 6 ساعات
+TRADE_SIZE = 30
 
 # ============= Telegram Bot =============
 class TelegramBot:
@@ -48,35 +48,28 @@ class TelegramBot:
 # ============= Binance Vision API =============
 def get_klines(symbol, interval='15m', limit=100):
     endpoints = [
-        f"https://data-api.binance.vision/api/v3/klines",
-        f"https://api1.binance.com/api/v3/klines",
-        f"https://api2.binance.com/api/v3/klines",
-        f"https://api3.binance.com/api/v3/klines",
+        "https://data-api.binance.vision/api/v3/klines",
+        "https://api1.binance.com/api/v3/klines",
+        "https://api2.binance.com/api/v3/klines",
+        "https://api3.binance.com/api/v3/klines",
     ]
-    
     params = {"symbol": symbol, "interval": interval, "limit": limit}
     
     for endpoint in endpoints:
         for attempt in range(2):
             try:
-                print(f"  🌐 Trying {endpoint} for {symbol}...")
+                print(f"  🌐 {endpoint} for {symbol}...")
                 response = requests.get(endpoint, params=params, timeout=30)
-                print(f"  📡 Status: {response.status_code}")
-                
                 if response.status_code == 200:
                     data = response.json()
-                    print(f"  ✅ Got {len(data)} candles from {endpoint}")
+                    print(f"  ✅ {len(data)} candles")
                     return data
-                
                 if response.status_code in [429, 418]:
-                    print(f"  ⏳ Rate limit on {endpoint}")
                     time.sleep(5)
                     continue
-                    
             except Exception as e:
-                print(f"  ❌ {endpoint} failed: {e}")
+                print(f"  ❌ {e}")
                 continue
-    
     raise Exception(f"All endpoints failed for {symbol}")
 
 # ============= Technical Indicators =============
@@ -129,11 +122,8 @@ def load_portfolio():
         with open(PORTFOLIO_FILE, 'r', encoding='utf-8') as f:
             return json.load(f)
     
-    holdings = {}
-    avg_buy_price = {}
-    last_buy_price = {}
-    last_buy_time = {}
-    trades_count = {}
+    holdings, avg_buy_price, last_buy_price = {}, {}, {}
+    last_buy_time, trades_count = {}, {}
     
     for _, coin_name in COINS:
         holdings[coin_name] = 0.0
@@ -162,6 +152,8 @@ def execute_scalp_trade(coin_name, price, portfolio, rsi):
     current_time = datetime.now()
     
     qty = portfolio['holdings'].get(coin_name, 0.0)
+    
+    # === منطق البيع المحسّن ===
     if qty > 0:
         avg_price = portfolio['avg_buy_price'][coin_name]
         profit_pct = ((price - avg_price) / avg_price) * 100
@@ -175,23 +167,23 @@ def execute_scalp_trade(coin_name, price, portfolio, rsi):
         should_sell = False
         reason = ""
         
-        # Take Profit (+3%)
+        # 1. Take Profit (الهدف الرئيسي +3%)
         if profit_pct >= SCALP_TAKE_PROFIT_PCT:
             should_sell = True
             reason = f"🎯 Take Profit (+{profit_pct:.2f}%)"
-        # Stop Loss (-3%)
+        # 2. Stop Loss (-3%)
         elif profit_pct <= SCALP_STOP_LOSS_PCT:
             should_sell = True
             reason = f"⚠️ Stop Loss ({profit_pct:.2f}%)"
-        # RSI مرتفع
-        elif rsi > SCALP_SELL_RSI:
+        # 3. RSI مرتفع + ربح كافٍ (لا تبيع بربح صغير!)
+        elif rsi > SCALP_SELL_RSI and profit_pct >= SCALP_MIN_PROFIT_PCT:
             should_sell = True
-            reason = f"📈 RSI مرتفع ({rsi:.1f})"
-        # Time Stop
+            reason = f"📈 RSI مرتفع ({rsi:.1f}) + ربح ({profit_pct:.2f}%)"
+        # 4. Time Stop (بعد 6 ساعات مع ربح)
         elif hours_held >= SCALP_TIME_LIMIT_HOURS and profit_pct > 0:
             should_sell = True
             reason = f"⏰ Time Stop ({hours_held:.1f}h)"
-            
+        
         if should_sell:
             sell_value = qty * price
             profit = sell_value - (qty * avg_price)
@@ -202,14 +194,14 @@ def execute_scalp_trade(coin_name, price, portfolio, rsi):
             trade_action = f"بيع {reason} @ ${price:,.2f} (ربح/خسارة: ${profit:.2f})"
             return trade_action
 
-    # شراء جديد
+    # === منطق الشراء المحسّن (RSI < 25 فقط) ===
     if rsi < SCALP_BUY_RSI and portfolio['cash'] >= TRADE_SIZE:
         last_time_str = portfolio['last_buy_time'].get(coin_name)
         if last_time_str:
             last_time = datetime.fromisoformat(last_time_str)
             hours_since = (current_time - last_time).total_seconds() / 3600
-            if hours_since < 1:
-                return "انتظار (مضاربة سابقة)"
+            if hours_since < 2:  # انتظار ساعتين بين صفقات نفس العملة
+                return f"انتظار ({hours_since:.1f}h < 2h)"
 
         qty_to_buy = TRADE_SIZE / price
         portfolio['holdings'][coin_name] = qty_to_buy
@@ -238,7 +230,7 @@ def calculate_portfolio_value(portfolio, current_prices):
 
 # ============= Main Analysis =============
 def analyze():
-    print("Running SCALPING BOT with improved settings...")
+    print("Running SCALPING BOT (fixed sell logic)...")
     
     last_state = load_state()
     portfolio = load_portfolio()
@@ -249,24 +241,20 @@ def analyze():
     
     for idx, (symbol, coin_name) in enumerate(COINS):
         print(f"\n--- {coin_name} ---")
-        
         if idx > 0:
             time.sleep(3)
         
         try:
             klines = get_klines(symbol, interval='15m', limit=100)
-            
-            if not klines or len(klines) == 0:
-                raise Exception("No klines data returned")
+            if not klines:
+                raise Exception("No klines data")
             
             closes = [float(k[4]) for k in klines]
             price = closes[-1]
             current_prices[coin_name] = price
             
             rsi = calculate_rsi(closes, SCALP_RSI_PERIOD)
-            macd, ema_12, ema_26 = calculate_macd(closes)
-            ema_9 = calculate_ema(closes[-20:], 9) if len(closes) >= 20 else None
-            ema_21 = calculate_ema(closes[-30:], 21) if len(closes) >= 30 else None
+            macd, _, _ = calculate_macd(closes)
             
             trade_action = execute_scalp_trade(coin_name, price, portfolio, rsi)
             
@@ -275,28 +263,18 @@ def analyze():
             elif "بيع" in trade_action: decision = "SELL"
             
             coin_reports.append({
-                'name': coin_name, 
-                'price': price, 
-                'rsi': rsi,
-                'decision': decision, 
-                'trade_action': trade_action,
-                'error': None
+                'name': coin_name, 'price': price, 'rsi': rsi,
+                'decision': decision, 'trade_action': trade_action, 'error': None
             })
             
-            new_state[coin_name] = {
-                'price': price, 'rsi': rsi, 'macd': macd, 'decision': decision
-            }
-            
+            new_state[coin_name] = {'price': price, 'rsi': rsi, 'macd': macd, 'decision': decision}
             print(f"✅ {coin_name}: ${price:,.2f} | RSI(6): {rsi:.1f} | {trade_action}")
             
         except Exception as e:
             error_msg = str(e)
-            print(f"❌ Error processing {coin_name}: {error_msg}")
+            print(f"❌ {coin_name}: {error_msg}")
             errors.append(f"{coin_name}: {error_msg}")
-            coin_reports.append({
-                'name': coin_name,
-                'error': error_msg
-            })
+            coin_reports.append({'name': coin_name, 'error': error_msg})
     
     save_state(new_state)
     save_portfolio(portfolio)
@@ -331,8 +309,8 @@ def analyze():
     msg_lines.append(f"⏰ {timestamp}")
     
     msg = "\n".join(msg_lines)
-    success = tg.send(msg)
-    print(f"\n📊 Report sent: {success}")
+    tg.send(msg)
+    print(f"\n📊 Report sent")
 
 if __name__ == "__main__":
     analyze()
