@@ -22,12 +22,14 @@ COINS = [
     ('ZECUSDT', 'ZEC'),
 ]
 
-# === إعدادات المضاربة السريعة ===
+# === إعدادات المضاربة المحسّنة ===
 SCALP_RSI_PERIOD = 6
 SCALP_BUY_RSI = 30
 SCALP_SELL_RSI = 60
-SCALP_TAKE_PROFIT_PCT = 1.5
+SCALP_TAKE_PROFIT_PCT = 3.0  # زيادة من 1.5% إلى 3%
+SCALP_STOP_LOSS_PCT = -3.0    # إضافة Stop Loss -3%
 SCALP_TIME_LIMIT_HOURS = 4
+TRADE_SIZE = 30  # تقليل من $50 إلى $30
 
 # ============= Telegram Bot =============
 class TelegramBot:
@@ -43,16 +45,13 @@ class TelegramBot:
             print(f"Telegram error: {e}")
             return False
 
-# ============= Binance Vision API (بيانات تاريخية - لا حظر) =============
+# ============= Binance Vision API =============
 def get_klines(symbol, interval='15m', limit=100):
-    """جلب الشموع من Binance Vision (بدون حظر)"""
-    # جرب عدة endpoints
     endpoints = [
         f"https://data-api.binance.vision/api/v3/klines",
         f"https://api1.binance.com/api/v3/klines",
         f"https://api2.binance.com/api/v3/klines",
         f"https://api3.binance.com/api/v3/klines",
-        f"https://api4.binance.com/api/v3/klines",
     ]
     
     params = {"symbol": symbol, "interval": interval, "limit": limit}
@@ -79,27 +78,6 @@ def get_klines(symbol, interval='15m', limit=100):
                 continue
     
     raise Exception(f"All endpoints failed for {symbol}")
-
-def get_price(symbol):
-    """جلب السعر الحالي"""
-    endpoints = [
-        f"https://api1.binance.com/api/v3/ticker/price",
-        f"https://api2.binance.com/api/v3/ticker/price",
-        f"https://api3.binance.com/api/v3/ticker/price",
-        f"https://data-api.binance.vision/api/v3/ticker/price",
-    ]
-    
-    params = {"symbol": symbol}
-    
-    for endpoint in endpoints:
-        try:
-            response = requests.get(endpoint, params=params, timeout=10)
-            if response.status_code == 200:
-                return float(response.json()['price'])
-        except:
-            continue
-    
-    raise Exception(f"Failed to get price for {symbol}")
 
 # ============= Technical Indicators =============
 def calculate_ema(prices, period):
@@ -197,26 +175,35 @@ def execute_scalp_trade(coin_name, price, portfolio, rsi):
         should_sell = False
         reason = ""
         
+        # Take Profit (+3%)
         if profit_pct >= SCALP_TAKE_PROFIT_PCT:
             should_sell = True
             reason = f"🎯 Take Profit (+{profit_pct:.2f}%)"
+        # Stop Loss (-3%)
+        elif profit_pct <= SCALP_STOP_LOSS_PCT:
+            should_sell = True
+            reason = f"⚠️ Stop Loss ({profit_pct:.2f}%)"
+        # RSI مرتفع
         elif rsi > SCALP_SELL_RSI:
             should_sell = True
             reason = f"📈 RSI مرتفع ({rsi:.1f})"
+        # Time Stop
         elif hours_held >= SCALP_TIME_LIMIT_HOURS and profit_pct > 0:
             should_sell = True
             reason = f"⏰ Time Stop ({hours_held:.1f}h)"
             
         if should_sell:
             sell_value = qty * price
+            profit = sell_value - (qty * avg_price)
             portfolio['cash'] += sell_value
             portfolio['holdings'][coin_name] = 0.0
             portfolio['avg_buy_price'][coin_name] = 0.0
             portfolio['total_trades'] += 1
-            trade_action = f"بيع {reason} @ ${price:,.2f} (ربح: ${sell_value - (qty*avg_price):.2f})"
+            trade_action = f"بيع {reason} @ ${price:,.2f} (ربح/خسارة: ${profit:.2f})"
             return trade_action
 
-    if rsi < SCALP_BUY_RSI and portfolio['cash'] >= 50:
+    # شراء جديد
+    if rsi < SCALP_BUY_RSI and portfolio['cash'] >= TRADE_SIZE:
         last_time_str = portfolio['last_buy_time'].get(coin_name)
         if last_time_str:
             last_time = datetime.fromisoformat(last_time_str)
@@ -224,9 +211,9 @@ def execute_scalp_trade(coin_name, price, portfolio, rsi):
             if hours_since < 1:
                 return "انتظار (مضاربة سابقة)"
 
-        qty_to_buy = 50 / price
+        qty_to_buy = TRADE_SIZE / price
         portfolio['holdings'][coin_name] = qty_to_buy
-        portfolio['cash'] -= 50
+        portfolio['cash'] -= TRADE_SIZE
         portfolio['total_trades'] += 1
         portfolio['trades_count'][coin_name] += 1
         portfolio['avg_buy_price'][coin_name] = price
@@ -251,7 +238,7 @@ def calculate_portfolio_value(portfolio, current_prices):
 
 # ============= Main Analysis =============
 def analyze():
-    print("Running SCALPING BOT with Binance Vision API...")
+    print("Running SCALPING BOT with improved settings...")
     
     last_state = load_state()
     portfolio = load_portfolio()
@@ -263,31 +250,24 @@ def analyze():
     for idx, (symbol, coin_name) in enumerate(COINS):
         print(f"\n--- {coin_name} ---")
         
-        # تأخير بين العملات
         if idx > 0:
             time.sleep(3)
         
         try:
-            # جلب الشموع (100 شمعة 15 دقيقة)
             klines = get_klines(symbol, interval='15m', limit=100)
             
             if not klines or len(klines) == 0:
                 raise Exception("No klines data returned")
             
-            # استخراج أسعار الإغلاق (index 4 في kline)
             closes = [float(k[4]) for k in klines]
-            
-            # السعر الحالي = آخر سعر إغلاق
             price = closes[-1]
             current_prices[coin_name] = price
             
-            # حساب المؤشرات
             rsi = calculate_rsi(closes, SCALP_RSI_PERIOD)
             macd, ema_12, ema_26 = calculate_macd(closes)
             ema_9 = calculate_ema(closes[-20:], 9) if len(closes) >= 20 else None
             ema_21 = calculate_ema(closes[-30:], 21) if len(closes) >= 30 else None
             
-            # تنفيذ المضاربة
             trade_action = execute_scalp_trade(coin_name, price, portfolio, rsi)
             
             decision = "HOLD"
@@ -323,7 +303,6 @@ def analyze():
     
     total_value, total_pnl, pnl_pct = calculate_portfolio_value(portfolio, current_prices)
     
-    # بناء الرسالة
     tg = TelegramBot(TELEGRAM_TOKEN, CHAT_ID)
     timestamp = datetime.now().strftime('%Y-%m-%d %H:%M UTC')
     
