@@ -25,6 +25,14 @@
     "PAXG": 0,
     "ZEC": 0
   },
-  "total_trades": 11,
-  "start_date": "2026-12-08"
+  "total_cost": {
+    "BTC": 0.0,
+    "PAXG": 0.0,
+    "ZEC": 0.0
+  },
+  "total_trades": 0,
+  "initial_value": 1000.0,
+  "strategy_start_value": 949.88,
+  "strategy_start_date": "2026-12-08",
+  "start_date": "2026-12-05"
 }
