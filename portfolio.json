@@ -1,5 +1,5 @@
 {
-  "cash": 949.8800306953111,
+  "cash": 949.88,
   "holdings": {
     "BTC": 0.0,
     "PAXG": 0.0,
@@ -11,20 +11,20 @@
     "ZEC": 0.0
   },
   "last_buy_price": {
-    "BTC": 42791.71,
-    "PAXG": 3731.47,
-    "ZEC": 824.38
+    "BTC": 0.0,
+    "PAXG": 0.0,
+    "ZEC": 0.0
   },
   "last_buy_time": {
-    "BTC": "2026-12-05T23:21:13.582080",
-    "PAXG": "2026-12-07T12:21:45.807749",
-    "ZEC": "2026-12-06T21:33:31.910827"
+    "BTC": null,
+    "PAXG": null,
+    "ZEC": null
   },
   "trades_count": {
-    "BTC": 2,
-    "PAXG": 2,
-    "ZEC": 2
+    "BTC": 0,
+    "PAXG": 0,
+    "ZEC": 0
   },
   "total_trades": 11,
-  "start_date": "2026-12-05"
+  "start_date": "2026-12-08"
 }
