@@ -13,7 +13,7 @@ STATE_FILE = "last_state.json"
 PORTFOLIO_FILE = "portfolio.json"
 
 VIRTUAL_CASH = 1000.0
-MAX_TRADES_PER_ASSET = 100
+MAX_TRADES_PER_ASSET = 10
 
 COINS = [
     ('BTCUSDT', 'BTC'),
@@ -21,15 +21,15 @@ COINS = [
     ('ZECUSDT', 'ZEC'),
 ]
 
-# === إعدادات المضاربة المحسّنة (تصحيح منطق البيع) ===
-SCALP_RSI_PERIOD = 6
-SCALP_BUY_RSI = 25              # شراء فقط عند تشبع بيعي حقيقي
-SCALP_SELL_RSI = 75             # رفع من 60 إلى 75
-SCALP_MIN_PROFIT_PCT = 1.0      # لا تبيع بـ RSI إلا إذا الربح >= 1%
-SCALP_TAKE_PROFIT_PCT = 3.0     # الهدف الرئيسي
-SCALP_STOP_LOSS_PCT = -3.0
-SCALP_TIME_LIMIT_HOURS = 6      # زيادة من 4 إلى 6 ساعات
-TRADE_SIZE = 30
+# === استراتيجية Smart Swing (هجينة ذكية) ===
+RSI_PERIOD = 12                  # متوسط السرعة (ليس سريعاً جداً ولا بطيئاً)
+BUY_RSI_THRESHOLD = 35           # شراء عند RSI < 35 (أسهل من 30)
+SELL_RSI_THRESHOLD = 65          # بيع عند RSI > 65 (أسهل من 75)
+TAKE_PROFIT_PCT = 5.0            # هدف ربح 5% (واقعي)
+STOP_LOSS_PCT = -4.0             # وقف خسارة 4% (ضيق لكن آمن)
+TRADE_SIZE = 50                  # حجم الصفقة $50
+MIN_HOURS_BETWEEN_TRADES = 12    # 12 ساعة بين صفقات نفس العملة
+TIME_STOP_HOURS = 24             # بيع إجباري بعد 24 ساعة
 
 # ============= Telegram Bot =============
 class TelegramBot:
@@ -46,7 +46,7 @@ class TelegramBot:
             return False
 
 # ============= Binance Vision API =============
-def get_klines(symbol, interval='15m', limit=100):
+def get_klines(symbol, interval='1h', limit=100):
     endpoints = [
         "https://data-api.binance.vision/api/v3/klines",
         "https://api1.binance.com/api/v3/klines",
@@ -58,17 +58,12 @@ def get_klines(symbol, interval='15m', limit=100):
     for endpoint in endpoints:
         for attempt in range(2):
             try:
-                print(f"  🌐 {endpoint} for {symbol}...")
                 response = requests.get(endpoint, params=params, timeout=30)
                 if response.status_code == 200:
-                    data = response.json()
-                    print(f"  ✅ {len(data)} candles")
-                    return data
+                    return response.json()
                 if response.status_code in [429, 418]:
                     time.sleep(5)
-                    continue
-            except Exception as e:
-                print(f"  ❌ {e}")
+            except:
                 continue
     raise Exception(f"All endpoints failed for {symbol}")
 
@@ -87,10 +82,9 @@ def calculate_macd(prices):
         return None, None, None
     ema_12 = calculate_ema(prices, 12)
     ema_26 = calculate_ema(prices, 26)
-    macd = ema_12 - ema_26
-    return macd, ema_12, ema_26
+    return ema_12 - ema_26, ema_12, ema_26
 
-def calculate_rsi(prices, period=6):
+def calculate_rsi(prices, period=12):
     if len(prices) < period + 1:
         return 50.0
     gains, losses = [], []
@@ -105,7 +99,7 @@ def calculate_rsi(prices, period=6):
     rs = avg_gain / avg_loss
     return 100 - (100 / (1 + rs))
 
-# ============= State Management =============
+# ============= State & Portfolio =============
 def load_state():
     if os.path.isfile(STATE_FILE):
         with open(STATE_FILE, 'r', encoding='utf-8') as f:
@@ -116,7 +110,6 @@ def save_state(state):
     with open(STATE_FILE, 'w', encoding='utf-8') as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
-# ============= Portfolio Management =============
 def load_portfolio():
     if os.path.isfile(PORTFOLIO_FILE):
         with open(PORTFOLIO_FILE, 'r', encoding='utf-8') as f:
@@ -147,13 +140,14 @@ def save_portfolio(portfolio):
     with open(PORTFOLIO_FILE, 'w', encoding='utf-8') as f:
         json.dump(portfolio, f, ensure_ascii=False, indent=2)
 
-def execute_scalp_trade(coin_name, price, portfolio, rsi):
+# ============= Smart Trading Logic =============
+def execute_smart_trade(coin_name, price, portfolio, rsi, macd, ema_9):
     trade_action = "لا يوجد تداول"
     current_time = datetime.now()
     
     qty = portfolio['holdings'].get(coin_name, 0.0)
     
-    # === منطق البيع المحسّن ===
+    # === منطق البيع الذكي ===
     if qty > 0:
         avg_price = portfolio['avg_buy_price'][coin_name]
         profit_pct = ((price - avg_price) / avg_price) * 100
@@ -167,22 +161,26 @@ def execute_scalp_trade(coin_name, price, portfolio, rsi):
         should_sell = False
         reason = ""
         
-        # 1. Take Profit (الهدف الرئيسي +3%)
-        if profit_pct >= SCALP_TAKE_PROFIT_PCT:
+        # 1. Take Profit (+5%) - الهدف الرئيسي
+        if profit_pct >= TAKE_PROFIT_PCT:
             should_sell = True
             reason = f"🎯 Take Profit (+{profit_pct:.2f}%)"
-        # 2. Stop Loss (-3%)
-        elif profit_pct <= SCALP_STOP_LOSS_PCT:
+        # 2. Stop Loss (-4%) - حماية رأس المال
+        elif profit_pct <= STOP_LOSS_PCT:
             should_sell = True
             reason = f"⚠️ Stop Loss ({profit_pct:.2f}%)"
-        # 3. RSI مرتفع + ربح كافٍ (لا تبيع بربح صغير!)
-        elif rsi > SCALP_SELL_RSI and profit_pct >= SCALP_MIN_PROFIT_PCT:
+        # 3. RSI مرتفع + ربح كافٍ - بيع ذكي
+        elif rsi > SELL_RSI_THRESHOLD and profit_pct >= 1.5:
             should_sell = True
             reason = f"📈 RSI مرتفع ({rsi:.1f}) + ربح ({profit_pct:.2f}%)"
-        # 4. Time Stop (بعد 6 ساعات مع ربح)
-        elif hours_held >= SCALP_TIME_LIMIT_HOURS and profit_pct > 0:
+        # 4. Time Stop (24 ساعة) - لا نحبس المال
+        elif hours_held >= TIME_STOP_HOURS and profit_pct > 0:
             should_sell = True
-            reason = f"⏰ Time Stop ({hours_held:.1f}h)"
+            reason = f"⏰ Time Stop ({hours_held:.0f}h, +{profit_pct:.2f}%)"
+        # 5. MACD reversal + ربح - بيع مبكر ذكي
+        elif macd is not None and macd < -20 and profit_pct >= 2.0:
+            should_sell = True
+            reason = f"📉 MACD سلبي + ربح ({profit_pct:.2f}%)"
         
         if should_sell:
             sell_value = qty * price
@@ -194,25 +192,30 @@ def execute_scalp_trade(coin_name, price, portfolio, rsi):
             trade_action = f"بيع {reason} @ ${price:,.2f} (ربح/خسارة: ${profit:.2f})"
             return trade_action
 
-    # === منطق الشراء المحسّن (RSI < 25 فقط) ===
-    if rsi < SCALP_BUY_RSI and portfolio['cash'] >= TRADE_SIZE:
+    # === منطق الشراء الذكي ===
+    if rsi < BUY_RSI_THRESHOLD and portfolio['cash'] >= TRADE_SIZE:
+        # تحقق من عدم التكرار
         last_time_str = portfolio['last_buy_time'].get(coin_name)
         if last_time_str:
             last_time = datetime.fromisoformat(last_time_str)
             hours_since = (current_time - last_time).total_seconds() / 3600
-            if hours_since < 2:  # انتظار ساعتين بين صفقات نفس العملة
-                return f"انتظار ({hours_since:.1f}h < 2h)"
-
+            if hours_since < MIN_HOURS_BETWEEN_TRADES:
+                return f"انتظار ({hours_since:.0f}h < {MIN_HOURS_BETWEEN_TRADES}h)"
+        
+        # تحقق من الحد الأقصى
+        if portfolio['trades_count'].get(coin_name, 0) >= MAX_TRADES_PER_ASSET:
+            return f"تجاوز الحد ({MAX_TRADES_PER_ASSET} صفقة)"
+        
         qty_to_buy = TRADE_SIZE / price
         portfolio['holdings'][coin_name] = qty_to_buy
         portfolio['cash'] -= TRADE_SIZE
         portfolio['total_trades'] += 1
-        portfolio['trades_count'][coin_name] += 1
+        portfolio['trades_count'][coin_name] = portfolio['trades_count'].get(coin_name, 0) + 1
         portfolio['avg_buy_price'][coin_name] = price
         portfolio['last_buy_price'][coin_name] = price
         portfolio['last_buy_time'][coin_name] = current_time.isoformat()
         
-        trade_action = f"شراء Scalp @ ${price:,.2f} (كمية: {qty_to_buy:.6f})"
+        trade_action = f"شراء Smart @ ${price:,.2f} (كمية: {qty_to_buy:.6f})"
         return trade_action
 
     return trade_action
@@ -230,7 +233,7 @@ def calculate_portfolio_value(portfolio, current_prices):
 
 # ============= Main Analysis =============
 def analyze():
-    print("Running SCALPING BOT (fixed sell logic)...")
+    print("Running SMART SWING BOT...")
     
     last_state = load_state()
     portfolio = load_portfolio()
@@ -245,7 +248,8 @@ def analyze():
             time.sleep(3)
         
         try:
-            klines = get_klines(symbol, interval='15m', limit=100)
+            # بيانات 1 ساعة (100 شمعة = ~4 أيام)
+            klines = get_klines(symbol, interval='1h', limit=100)
             if not klines:
                 raise Exception("No klines data")
             
@@ -253,10 +257,11 @@ def analyze():
             price = closes[-1]
             current_prices[coin_name] = price
             
-            rsi = calculate_rsi(closes, SCALP_RSI_PERIOD)
-            macd, _, _ = calculate_macd(closes)
+            rsi = calculate_rsi(closes, RSI_PERIOD)
+            macd, ema_12, ema_26 = calculate_macd(closes)
+            ema_9 = calculate_ema(closes[-20:], 9) if len(closes) >= 20 else None
             
-            trade_action = execute_scalp_trade(coin_name, price, portfolio, rsi)
+            trade_action = execute_smart_trade(coin_name, price, portfolio, rsi, macd, ema_9)
             
             decision = "HOLD"
             if "شراء" in trade_action: decision = "BUY"
@@ -268,7 +273,7 @@ def analyze():
             })
             
             new_state[coin_name] = {'price': price, 'rsi': rsi, 'macd': macd, 'decision': decision}
-            print(f"✅ {coin_name}: ${price:,.2f} | RSI(6): {rsi:.1f} | {trade_action}")
+            print(f"✅ {coin_name}: ${price:,.2f} | RSI(12): {rsi:.1f} | {trade_action}")
             
         except Exception as e:
             error_msg = str(e)
@@ -284,7 +289,7 @@ def analyze():
     tg = TelegramBot(TELEGRAM_TOKEN, CHAT_ID)
     timestamp = datetime.now().strftime('%Y-%m-%d %H:%M UTC')
     
-    msg_lines = [f"⚡ <b>Scalping Bot Report (15m)</b>\n{'━' * 25}"]
+    msg_lines = [f"🧠 <b>Smart Swing Bot Report (1h)</b>\n{'━' * 25}"]
     
     for report in coin_reports:
         if report.get('error'):
@@ -292,7 +297,7 @@ def analyze():
         else:
             emoji = "🟢" if report['decision'] == "BUY" else ("🔴" if report['decision'] == "SELL" else "🟡")
             msg_lines.append(f"\n{emoji} <b>{report['name']}:</b> ${report['price']:,.2f}")
-            msg_lines.append(f"📊 RSI(6): {report['rsi']:.1f}")
+            msg_lines.append(f"📊 RSI(12): {report['rsi']:.1f}")
             msg_lines.append(f"💼 {report['trade_action']}")
     
     if errors:
@@ -306,6 +311,7 @@ def analyze():
     msg_lines.append(f"💰 <b>Portfolio:</b> ${total_value:,.2f}")
     msg_lines.append(f"📈 <b>PnL:</b> {pnl_emoji} ${total_pnl:+,.2f} ({pnl_pct:+.2f}%)")
     msg_lines.append(f"🔄 <b>Trades:</b> {portfolio['total_trades']}")
+    msg_lines.append(f"🎯 <b>Strategy:</b> Smart Swing (RSI12, TP+5%, SL-4%)")
     msg_lines.append(f"⏰ {timestamp}")
     
     msg = "\n".join(msg_lines)
