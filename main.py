@@ -22,7 +22,7 @@ COINS = [
     ('ZECUSDT', 'ZEC'),
 ]
 
-# === استراتيجية Smart Swing ===
+# === استراتيجية Smart Swing v2 (مع فلتر الاتجاه) ===
 RSI_PERIOD = 12
 BUY_RSI_THRESHOLD = 35
 SELL_RSI_THRESHOLD = 65
@@ -32,6 +32,7 @@ TRADE_SIZE = 50
 MIN_HOURS_BETWEEN_TRADES = 12
 TIME_STOP_HOURS = 24
 MACD_SELL_PCT = -0.5
+TREND_EMA_PERIOD = 50  # فلتر الاتجاه الجديد
 
 # ============= Telegram Bot =============
 class TelegramBot:
@@ -48,7 +49,7 @@ class TelegramBot:
             return False
 
 # ============= Binance Vision API =============
-def get_klines(symbol, interval='1h', limit=200):
+def get_klines(symbol, interval='1h', limit=300):
     endpoints = [
         "https://data-api.binance.vision/api/v3/klines",
         "https://api1.binance.com/api/v3/klines",
@@ -161,20 +162,18 @@ def save_portfolio(portfolio):
     with open(PORTFOLIO_FILE, 'w', encoding='utf-8') as f:
         json.dump(portfolio, f, ensure_ascii=False, indent=2)
 
-# ============= Smart Trading Logic =============
-def execute_smart_trade(coin_name, price, portfolio, rsi, macd, ema_9):
+# ============= Smart Trading Logic v2 =============
+def execute_smart_trade(coin_name, price, portfolio, rsi, macd, ema_50):
     trade_action = "لا يوجد تداول"
     current_time = datetime.now()
     
     qty = portfolio['holdings'].get(coin_name, 0.0)
     
-    # === منطق البيع الذكي ===
+    # === منطق البيع ===
     if qty > 0:
-        avg_price = portfolio['avg_buy_price'][coin_name]
         total_cost = portfolio['total_cost'].get(coin_name, 0.0)
-        
-        true_avg_price = total_cost / qty if qty > 0 else avg_price
-        profit_pct = ((price - true_avg_price) / true_avg_price) * 100
+        true_avg_price = total_cost / qty if qty > 0 else 0
+        profit_pct = ((price - true_avg_price) / true_avg_price) * 100 if true_avg_price > 0 else 0
         
         last_time_str = portfolio['last_buy_time'].get(coin_name)
         hours_held = 0
@@ -214,8 +213,12 @@ def execute_smart_trade(coin_name, price, portfolio, rsi, macd, ema_9):
             trade_action = f"بيع {reason} @ ${price:,.2f} (ربح/خسارة: ${profit:+.2f}, عمولة ${sell_fee:.2f})"
             return trade_action
 
-    # === منطق الشراء الذكي ===
+    # === منطق الشراء v2 (مع فلتر الاتجاه) ===
     if rsi < BUY_RSI_THRESHOLD and portfolio['cash'] >= (TRADE_SIZE * 1.01):
+        # فلتر الاتجاه الجديد: لا تشتري في اتجاه هابط
+        if ema_50 is not None and price < ema_50:
+            return f"⛔ تجاهل (اتجاه هابط: السعر ${price:,.0f} < EMA50 ${ema_50:,.0f})"
+        
         last_time_str = portfolio['last_buy_time'].get(coin_name)
         if last_time_str:
             last_time = datetime.fromisoformat(last_time_str)
@@ -245,7 +248,10 @@ def execute_smart_trade(coin_name, price, portfolio, rsi, macd, ema_9):
         portfolio['last_buy_price'][coin_name] = price
         portfolio['last_buy_time'][coin_name] = current_time.isoformat()
         
-        trade_action = f"شراء Smart @ ${price:,.2f} (كمية: {qty_to_buy:.6f}, عمولة ${buy_fee:.2f})"
+        trend_info = ""
+        if ema_50 is not None:
+            trend_info = f" (EMA50: ${ema_50:,.0f})"
+        trade_action = f"شراء Smart @ ${price:,.2f} (كمية: {qty_to_buy:.6f}, عمولة ${buy_fee:.2f}){trend_info}"
         return trade_action
 
     return trade_action
@@ -270,7 +276,7 @@ def calculate_portfolio_value(portfolio, current_prices):
 
 # ============= Main Analysis =============
 def analyze():
-    print("Running SMART SWING BOT (Honest Accounting)...")
+    print("Running SMART SWING BOT v2 (with Trend Filter)...")
     
     last_state = load_state()
     portfolio = load_portfolio()
@@ -285,7 +291,7 @@ def analyze():
             time.sleep(3)
         
         try:
-            klines = get_klines(symbol, interval='1h', limit=200)
+            klines = get_klines(symbol, interval='1h', limit=300)
             if not klines:
                 raise Exception("No klines data")
             
@@ -295,13 +301,14 @@ def analyze():
             
             rsi = calculate_rsi(closes, RSI_PERIOD)
             macd, ema_12, ema_26 = calculate_macd(closes)
-            ema_9 = calculate_ema(closes[-20:], 9) if len(closes) >= 20 else None
+            ema_50 = calculate_ema(closes, TREND_EMA_PERIOD) if len(closes) >= TREND_EMA_PERIOD else None
             
-            trade_action = execute_smart_trade(coin_name, price, portfolio, rsi, macd, ema_9)
+            trade_action = execute_smart_trade(coin_name, price, portfolio, rsi, macd, ema_50)
             
             decision = "HOLD"
             if "شراء" in trade_action: decision = "BUY"
             elif "بيع" in trade_action: decision = "SELL"
+            elif "تجاهل" in trade_action: decision = "BLOCKED"
             
             coin_reports.append({
                 'name': coin_name, 'price': price, 'rsi': rsi,
@@ -325,13 +332,20 @@ def analyze():
     tg = TelegramBot(TELEGRAM_TOKEN, CHAT_ID)
     timestamp = datetime.now().strftime('%Y-%m-%d %H:%M UTC')
     
-    msg_lines = [f"🧠 <b>Smart Swing Bot Report (1h)</b>\n{'━' * 25}"]
+    msg_lines = [f"🧠 <b>Smart Swing Bot v2 (1h)</b>\n{'━' * 25}"]
     
     for report in coin_reports:
         if report.get('error'):
             msg_lines.append(f"\n⚠️ <b>{report['name']}:</b> خطأ - {report['error'][:60]}")
         else:
-            emoji = "🟢" if report['decision'] == "BUY" else ("🔴" if report['decision'] == "SELL" else "🟡")
+            if report['decision'] == "BUY":
+                emoji = "🟢"
+            elif report['decision'] == "SELL":
+                emoji = "🔴"
+            elif report['decision'] == "BLOCKED":
+                emoji = "⛔"
+            else:
+                emoji = "🟡"
             msg_lines.append(f"\n{emoji} <b>{report['name']}:</b> ${report['price']:,.2f}")
             msg_lines.append(f"📊 RSI(12): {report['rsi']:.1f}")
             msg_lines.append(f"💼 {report['trade_action']}")
@@ -357,7 +371,7 @@ def analyze():
         msg_lines.append(f"🔄 <b>Recovery:</b> {recovery_pct:.1f}% من الخسارة تعوضت")
     
     msg_lines.append(f"🔄 <b>Trades:</b> {portfolio['total_trades']}")
-    msg_lines.append(f"🎯 <b>Strategy:</b> Smart Swing (RSI12, TP+5%, SL-4%, Fee 0.2%)")
+    msg_lines.append(f"🎯 <b>Strategy:</b> Smart Swing v2 (RSI12, TP+5%, SL-4%, Fee 0.2%, Trend Filter)")
     msg_lines.append(f"⏰ {timestamp}")
     
     msg = "\n".join(msg_lines)
