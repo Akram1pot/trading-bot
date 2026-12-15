@@ -22,7 +22,7 @@ COINS = [
     ('ZECUSDT', 'ZEC'),
 ]
 
-# === استراتيجية Smart Swing v2 (مع فلتر الاتجاه) ===
+# === استراتيجية Smart Swing v2 ===
 RSI_PERIOD = 12
 BUY_RSI_THRESHOLD = 35
 SELL_RSI_THRESHOLD = 65
@@ -32,7 +32,7 @@ TRADE_SIZE = 50
 MIN_HOURS_BETWEEN_TRADES = 12
 TIME_STOP_HOURS = 24
 MACD_SELL_PCT = -0.5
-TREND_EMA_PERIOD = 50  # فلتر الاتجاه الجديد
+TREND_EMA_PERIOD = 50
 
 # ============= Telegram Bot =============
 class TelegramBot:
@@ -42,11 +42,19 @@ class TelegramBot:
     
     def send(self, text):
         try:
-            requests.post(self.url, json={"chat_id": self.chat_id, "text": text, "parse_mode": "HTML"}, timeout=10)
-            return True
+            resp = requests.post(self.url, json={"chat_id": self.chat_id, "text": text, "parse_mode": "HTML"}, timeout=10)
+            if resp.status_code != 200:
+                print(f"Telegram rejected: {resp.text[:200]}")
+                # محاولة بديلة بدون HTML
+                requests.post(self.url, json={"chat_id": self.chat_id, "text": text}, timeout=10)
+            return resp.status_code == 200
         except Exception as e:
             print(f"Telegram error: {e}")
             return False
+
+def sanitize(text):
+    """حماية النصوص الديناميكية من كسر HTML"""
+    return str(text).replace('<', '&lt;').replace('>', '&gt;')
 
 # ============= Binance Vision API =============
 def get_klines(symbol, interval='1h', limit=300):
@@ -215,16 +223,16 @@ def execute_smart_trade(coin_name, price, portfolio, rsi, macd, ema_50):
 
     # === منطق الشراء v2 (مع فلتر الاتجاه) ===
     if rsi < BUY_RSI_THRESHOLD and portfolio['cash'] >= (TRADE_SIZE * 1.01):
-        # فلتر الاتجاه الجديد: لا تشتري في اتجاه هابط
+        # فلتر الاتجاه: لا تشتري في اتجاه هابط
         if ema_50 is not None and price < ema_50:
-            return f"⛔ تجاهل (اتجاه هابط: السعر ${price:,.0f} < EMA50 ${ema_50:,.0f})"
+            return f"⛔ تجاهل (اتجاه هابط: السعر ${price:,.0f} تحت EMA50 ${ema_50:,.0f})"
         
         last_time_str = portfolio['last_buy_time'].get(coin_name)
         if last_time_str:
             last_time = datetime.fromisoformat(last_time_str)
             hours_since = (current_time - last_time).total_seconds() / 3600
             if hours_since < MIN_HOURS_BETWEEN_TRADES:
-                return f"انتظار ({hours_since:.0f}h < {MIN_HOURS_BETWEEN_TRADES}h)"
+                return f"انتظار (مرّت {hours_since:.0f}h فقط، المطلوب {MIN_HOURS_BETWEEN_TRADES}h)"
         
         if portfolio['trades_count'].get(coin_name, 0) >= MAX_TRADES_PER_ASSET:
             return f"تجاوز الحد ({MAX_TRADES_PER_ASSET} صفقة)"
@@ -276,7 +284,7 @@ def calculate_portfolio_value(portfolio, current_prices):
 
 # ============= Main Analysis =============
 def analyze():
-    print("Running SMART SWING BOT v2 (with Trend Filter)...")
+    print("Running SMART SWING BOT v2 (with Trend Filter + HTML Fix)...")
     
     last_state = load_state()
     portfolio = load_portfolio()
@@ -336,7 +344,7 @@ def analyze():
     
     for report in coin_reports:
         if report.get('error'):
-            msg_lines.append(f"\n⚠️ <b>{report['name']}:</b> خطأ - {report['error'][:60]}")
+            msg_lines.append(f"\n⚠️ <b>{report['name']}:</b> خطأ - {sanitize(report['error'][:60])}")
         else:
             if report['decision'] == "BUY":
                 emoji = "🟢"
@@ -348,13 +356,13 @@ def analyze():
                 emoji = "🟡"
             msg_lines.append(f"\n{emoji} <b>{report['name']}:</b> ${report['price']:,.2f}")
             msg_lines.append(f"📊 RSI(12): {report['rsi']:.1f}")
-            msg_lines.append(f"💼 {report['trade_action']}")
+            msg_lines.append(f"💼 {sanitize(report['trade_action'])}")
     
     if errors:
         msg_lines.append(f"\n{'━' * 25}")
         msg_lines.append(f"⚠️ <b>Errors:</b>")
         for err in errors:
-            msg_lines.append(f"  • {err[:80]}")
+            msg_lines.append(f"  • {sanitize(err[:80])}")
     
     pnl_emoji = "🟢" if total_pnl >= 0 else "🔴"
     strategy_emoji = "🟢" if strategy_pnl >= 0 else "🔴"
@@ -371,12 +379,12 @@ def analyze():
         msg_lines.append(f"🔄 <b>Recovery:</b> {recovery_pct:.1f}% من الخسارة تعوضت")
     
     msg_lines.append(f"🔄 <b>Trades:</b> {portfolio['total_trades']}")
-    msg_lines.append(f"🎯 <b>Strategy:</b> Smart Swing v2 (RSI12, TP+5%, SL-4%, Fee 0.2%, Trend Filter)")
+    msg_lines.append(f"🎯 <b>Strategy:</b> Smart Swing v2 (Trend Filter + Fee 0.2%)")
     msg_lines.append(f"⏰ {timestamp}")
     
     msg = "\n".join(msg_lines)
-    tg.send(msg)
-    print(f"\n📊 Report sent")
+    success = tg.send(msg)
+    print(f"\n📊 Report sent: {success}")
 
 if __name__ == "__main__":
     analyze()
