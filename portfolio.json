@@ -1,19 +1,19 @@
 {
-  "cash": 650.1586431525462,
+  "cash": 943.4578996076798,
   "holdings": {
-    "BTC": 0.0021890632581258243,
+    "BTC": 0.0,
     "PAXG": 0.013752698967172306,
-    "ZEC": 0.23964779255597174
+    "ZEC": 0.0
   },
   "avg_buy_price": {
-    "BTC": 45773.00341963925,
+    "BTC": 0.0,
     "PAXG": 3642.9213000000004,
-    "ZEC": 627.1703920030734
+    "ZEC": 0.0
   },
   "last_buy_price": {
-    "BTC": 45067.49,
+    "BTC": 0.0,
     "PAXG": 3635.65,
-    "ZEC": 600.8
+    "ZEC": 0.0
   },
   "last_buy_time": {
     "BTC": "2026-12-21T17:37:17.661522",
@@ -21,16 +21,16 @@
     "ZEC": "2026-12-22T19:29:47.789849"
   },
   "trades_count": {
-    "BTC": 5,
+    "BTC": 0,
     "PAXG": 2,
-    "ZEC": 3
+    "ZEC": 0
   },
   "total_cost": {
-    "BTC": 100.2,
+    "BTC": 0.0,
     "PAXG": 50.1,
-    "ZEC": 150.3
+    "ZEC": 0.0
   },
-  "total_trades": 19,
+  "total_trades": 21,
   "initial_value": 1000.0,
   "strategy_start_value": 949.88,
   "strategy_start_date": "2026-12-08",
@@ -43,13 +43,13 @@
     },
     "BTC": {
       "dca_level": 1,
-      "tp_level": 0,
-      "highest_profit": 0.9670310352374719
+      "tp_level": 2,
+      "highest_profit": 5.1458204714400475
     },
     "ZEC": {
       "dca_level": 2,
-      "tp_level": 0,
-      "highest_profit": 0.0
+      "tp_level": 2,
+      "highest_profit": 25.43640612360809
     }
   }
 }

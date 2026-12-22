@@ -1,17 +1,17 @@
 {
   "BTC": {
-    "price": 45290.0,
-    "rsi": 49.62200086459848,
-    "decision": "BUY"
+    "price": 48128.4,
+    "rsi": 71.32314997235305,
+    "decision": "SELL"
   },
   "PAXG": {
-    "price": 3576.86,
-    "rsi": 44.836049145163365,
+    "price": 3591.8,
+    "rsi": 54.29222763975534,
     "decision": "BUY"
   },
   "ZEC": {
-    "price": 600.8,
-    "rsi": 38.614668405294026,
-    "decision": "BUY"
+    "price": 786.7,
+    "rsi": 80.01794851286056,
+    "decision": "SELL"
   }
 }
