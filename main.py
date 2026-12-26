@@ -21,14 +21,20 @@ COINS = [
     ('ZECUSDT', 'ZEC'),
 ]
 
-# === استراتيجية Smart Grid Pro ===
-TRADE_SIZE = 50              # حجم كل شريحة
-INITIAL_RSI_THRESHOLD = 50   # شراء أولي فقط إذا RSI < 50 (ليس في القمة)
-DCA_LEVELS = [-2.0, -5.0, -8.0]  # مستويات الشراء الإضافي
-TP_LEVELS = [2.0, 4.0]       # مستويات جني الربح (50% ثم الباقي)
-HARD_STOP_LOSS = -10.0       # خروج شامل عند -10%
-TRAILING_STOP_PCT = 1.5      # Stop متحرك (يحمي الأرباح)
-COOLDOWN_HOURS = 1           # لا يشتري مرتين في نفس الساعة
+# === استراتيجية Smart Grid Pro v2 (بدون فلتر أخبار) ===
+TRADE_SIZE = 50
+INITIAL_RSI_THRESHOLD = 50
+DCA_LEVELS = [-2.0, -5.0, -8.0]
+HARD_STOP_LOSS = -10.0
+TRAILING_STOP_PCT = 1.5
+COOLDOWN_HOURS = 1
+
+# RR ديناميكي
+STOP_LOSS_PCT = -4.0
+RR_RATIO_TP1 = 2.0
+RR_RATIO_TP2 = 3.0
+TP1_PCT = abs(STOP_LOSS_PCT) * RR_RATIO_TP1   # +8%
+TP2_PCT = abs(STOP_LOSS_PCT) * RR_RATIO_TP2   # +12%
 
 # ============= Telegram Bot =============
 class TelegramBot:
@@ -48,6 +54,17 @@ class TelegramBot:
 
 def sanitize(text):
     return str(text).replace('<', '&lt;').replace('>', '&gt;')
+
+# ============= فلتر الويكند لـ BTC فقط =============
+def check_weekend_filter(coin_name):
+    if coin_name != 'BTC':
+        return False, None
+    weekday = datetime.utcnow().weekday()
+    if weekday == 5:
+        return True, "⛔ ويكند (سبت) - فخاخ سيولة BTC"
+    if weekday == 6:
+        return True, "⛔ ويكند (أحد) - فخاخ سيولة BTC"
+    return False, None
 
 # ============= Binance Vision API =============
 def get_klines(symbol, interval='1h', limit=300):
@@ -157,7 +174,7 @@ def save_portfolio(portfolio):
     with open(PORTFOLIO_FILE, 'w', encoding='utf-8') as f:
         json.dump(portfolio, f, ensure_ascii=False, indent=2)
 
-# ============= Smart Grid Pro Logic =============
+# ============= Smart Grid Pro v2 Logic =============
 def do_buy(coin_name, price, portfolio, label, amount=None):
     buy_amount = amount or TRADE_SIZE
     qty_to_buy = buy_amount / price
@@ -201,9 +218,13 @@ def execute_smart_grid(coin_name, price, portfolio, rsi):
     qty = portfolio['holdings'].get(coin_name, 0.0)
     pos = portfolio['positions'].get(coin_name, {'dca_level': 0, 'tp_level': 0, 'highest_profit': 0.0})
     
+    # === فلتر الويكند لـ BTC ===
+    is_weekend, weekend_msg = check_weekend_filter(coin_name)
+    if is_weekend and qty <= 0:
+        return weekend_msg
+    
     # === لا يوجد مركز: شراء أولي ذكي ===
     if qty <= 0:
-        # شرط ذكي: RSI < 50 (ليس في القمة)
         if rsi < INITIAL_RSI_THRESHOLD and portfolio['cash'] >= (TRADE_SIZE * 1.01):
             pos['dca_level'] = 0
             pos['tp_level'] = 0
@@ -214,43 +235,41 @@ def execute_smart_grid(coin_name, price, portfolio, rsi):
             return f"⏳ انتظار (RSI {rsi:.1f} مرتفع، ننتظر تصحيح)"
         return "لا يوجد تداول (كاش غير كافٍ)"
     
-    # === يوجد مركز: منطق الشبكة الذكية ===
+    # === يوجد مركز: منطق الشبكة الذكية مع RR ديناميكي ===
     avg_price = portfolio['avg_buy_price'][coin_name]
     last_price = portfolio['last_buy_price'].get(coin_name, avg_price)
     profit_pct = ((price - avg_price) / avg_price) * 100
     
-    # تحديث أعلى ربح وصل إليه (للـ Trailing Stop)
     if profit_pct > pos.get('highest_profit', 0.0):
         pos['highest_profit'] = profit_pct
         portfolio['positions'][coin_name] = pos
     
-    # 1. جني ربح متدرج: 50% عند +2%, الباقي عند +4%
-    if profit_pct >= TP_LEVELS[1] and pos['tp_level'] < 2:
+    # 1. RR ديناميكي: TP1 = +8% (50%), TP2 = +12% (الباقي)
+    if profit_pct >= TP2_PCT and pos['tp_level'] < 2:
         pos['tp_level'] = 2
         portfolio['positions'][coin_name] = pos
-        return do_sell(coin_name, price, portfolio, f"🎯 ربح نهائي (+{profit_pct:.2f}%)", 1.0)
-    elif profit_pct >= TP_LEVELS[0] and pos['tp_level'] < 1:
+        return do_sell(coin_name, price, portfolio, f"🎯 RR نهائي (+{profit_pct:.2f}% = 3x SL)", 1.0)
+    elif profit_pct >= TP1_PCT and pos['tp_level'] < 1:
         pos['tp_level'] = 1
         portfolio['positions'][coin_name] = pos
-        return do_sell(coin_name, price, portfolio, f"💰 ربح جزئي (+{profit_pct:.2f}%)", 0.5)
+        return do_sell(coin_name, price, portfolio, f"💰 RR جزئي (+{profit_pct:.2f}% = 2x SL)", 0.5)
     
-    # 2. Stop Loss متحرك (يحمي الأرباح)
+    # 2. Trailing Stop
     trailing_stop = pos['highest_profit'] - TRAILING_STOP_PCT
     if profit_pct < trailing_stop and pos['highest_profit'] > 1.0:
         return do_sell(coin_name, price, portfolio, f"🛡️ Trailing Stop (كان +{pos['highest_profit']:.1f}%, الآن {profit_pct:+.2f}%)", 1.0)
     
-    # 3. Stop Loss شامل (حماية قصوى)
+    # 3. Stop Loss شامل
     if profit_pct <= HARD_STOP_LOSS:
         return do_sell(coin_name, price, portfolio, f"⚠️ خروج شامل ({profit_pct:.2f}%)", 1.0)
     
-    # 4. DCA متدرج (شراء عند مستويات محددة)
+    # 4. DCA متدرج
     drop_from_avg = ((price - avg_price) / avg_price) * 100
     dca_level = pos.get('dca_level', 0)
     
     if dca_level < len(DCA_LEVELS):
         next_level = DCA_LEVELS[dca_level]
         if drop_from_avg <= next_level and portfolio['cash'] >= (TRADE_SIZE * 1.01):
-            # Cooldown: لا يشتري مرتين في نفس الساعة
             last_time_str = portfolio['last_buy_time'].get(coin_name)
             if last_time_str:
                 last_time = datetime.fromisoformat(last_time_str)
@@ -261,7 +280,7 @@ def execute_smart_grid(coin_name, price, portfolio, rsi):
             portfolio['positions'][coin_name] = pos
             return do_buy(coin_name, price, portfolio, f"📉 DCA Level {pos['dca_level']}/{len(DCA_LEVELS)} ({drop_from_avg:.1f}%)")
     
-    return f"🕸️ مراقبة (ربح {profit_pct:+.2f}%, DCA {dca_level}/{len(DCA_LEVELS)}, TP {pos['tp_level']}/{len(TP_LEVELS)})"
+    return f"🕸️ مراقبة (ربح {profit_pct:+.2f}%, DCA {dca_level}/{len(DCA_LEVELS)}, TP {pos['tp_level']}/2, RR: SL={STOP_LOSS_PCT}% → TP1=+{TP1_PCT:.0f}%, TP2=+{TP2_PCT:.0f}%)"
 
 def calculate_portfolio_value(portfolio, current_prices):
     current_value = portfolio['cash']
@@ -280,7 +299,8 @@ def calculate_portfolio_value(portfolio, current_prices):
 
 # ============= Main Analysis =============
 def analyze():
-    print("Running SMART GRID PRO BOT...")
+    print("Running SMART GRID PRO v2 (Weekend Filter + RR Dynamic)...")
+    
     last_state = load_state()
     portfolio = load_portfolio()
     coin_reports = []
@@ -306,13 +326,14 @@ def analyze():
             decision = "HOLD"
             if "شراء" in trade_action or "دخول" in trade_action or "DCA" in trade_action: decision = "BUY"
             elif "بيع" in trade_action or "خروج" in trade_action: decision = "SELL"
+            elif "⛔" in trade_action: decision = "BLOCKED"
             
             qty = portfolio['holdings'].get(coin_name, 0.0)
             avg_p = portfolio['avg_buy_price'].get(coin_name, 0.0)
             pos = portfolio['positions'].get(coin_name, {})
             if qty > 0:
                 profit_now = ((price - avg_p) / avg_p) * 100
-                grid_status = f"المركز: {qty:.6f} | المتوسط: ${avg_p:,.2f} | ربح: {profit_now:+.2f}% | DCA: {pos.get('dca_level',0)}/{len(DCA_LEVELS)} | TP: {pos.get('tp_level',0)}/{len(TP_LEVELS)}"
+                grid_status = f"المركز: {qty:.6f} | المتوسط: ${avg_p:,.2f} | ربح: {profit_now:+.2f}% | DCA: {pos.get('dca_level',0)}/{len(DCA_LEVELS)} | TP: {pos.get('tp_level',0)}/2"
             else:
                 grid_status = "لا يوجد مركز"
             
@@ -335,7 +356,8 @@ def analyze():
     
     tg = TelegramBot(TELEGRAM_TOKEN, CHAT_ID)
     timestamp = datetime.now().strftime('%Y-%m-%d %H:%M UTC')
-    msg_lines = [f"🕸️ <b>Smart Grid Pro Bot</b>\n{'━' * 25}"]
+    msg_lines = [f"🕸️ <b>Smart Grid Pro v2</b>\n{'━' * 25}"]
+    
     for report in coin_reports:
         if report.get('error'):
             msg_lines.append(f"\n⚠️ <b>{report['name']}:</b> خطأ - {sanitize(report['error'][:60])}")
@@ -344,6 +366,8 @@ def analyze():
                 emoji = "🟢"
             elif report['decision'] == "SELL":
                 emoji = "🔴"
+            elif report['decision'] == "BLOCKED":
+                emoji = "⛔"
             else:
                 emoji = "🟡"
             msg_lines.append(f"\n{emoji} <b>{report['name']}:</b> ${report['price']:,.2f}")
@@ -367,7 +391,7 @@ def analyze():
         recovery_pct = (strategy_pnl / abs(total_pnl)) * 100
         msg_lines.append(f"🔄 <b>Recovery:</b> {recovery_pct:.1f}% من الخسارة تعوضت")
     msg_lines.append(f"🔄 <b>Trades:</b> {portfolio['total_trades']}")
-    msg_lines.append(f"🕸️ <b>Strategy:</b> Smart Grid Pro (DCA -2/-5/-8%, TP +2/+4%, Trailing Stop)")
+    msg_lines.append(f"🕸️ <b>Strategy:</b> Smart Grid Pro v2 (RR 1:2/1:3, Weekend Filter)")
     msg_lines.append(f"⏰ {timestamp}")
     msg = "\n".join(msg_lines)
     success = tg.send(msg)
